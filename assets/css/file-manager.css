@@ -1985,6 +1985,33 @@
     padding: 22px 24px 24px;
 }
 
+.fm-about-license-pane{
+    display: flex;
+    min-height: 280px;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.fm-about-license-toolbar{
+    display: flex;
+    justify-content: flex-start;
+}
+
+.fm-about-license-text{
+    margin: 0;
+    min-height: 0;
+    flex: 1 1 auto;
+    overflow: auto;
+    padding: 12px 14px;
+    border: 1px solid var(--fm-border);
+    border-radius: 8px;
+    background: var(--fm-soft, #f5f7fa);
+    color: var(--fm-text);
+    font-size: 12px;
+    line-height: 1.55;
+    white-space: pre-wrap;
+}
+
 .fm-about-brand{
     display: flex;
     align-items: center;
@@ -2179,7 +2206,7 @@
 }
 
 [hidden]{
-    display: none !important;
+    display: none;
 }
 
 .fm-settings-row{

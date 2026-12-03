@@ -451,7 +451,6 @@
             }
         });
         on('fm_settings_security_save', 'click', HF.security_save_account);
-        on('fm_settings_security_cancel', 'click', cancel_security_dialog);
         on('fm_security_logout', 'click', function () {
             HF.Util.ajax({
                 url: '/logout',

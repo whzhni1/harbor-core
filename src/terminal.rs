@@ -17,14 +17,20 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
 const MAX_SESSIONS: usize = 16;
+const INITIAL_OUTPUT_CAP: usize = 64 * 1024;
 const REAPER_TICK: Duration = Duration::from_secs(30);
 
 enum SpawnSpec {
-    Local,
+    Local {
+        cwd: Option<String>,
+        prefill: Option<String>,
+    },
     Remote {
         target: crate::ssh::Target,
         cols: u16,
         rows: u16,
+        cwd: Option<String>,
+        prefill: Option<String>,
     },
 }
 
@@ -33,6 +39,7 @@ pub struct WsParams {
     session: Option<String>,
     device: Option<String>,
     path: Option<String>,
+    file: Option<String>,
     cols: Option<u16>,
     rows: Option<u16>,
 }
@@ -46,14 +53,20 @@ enum Control {
 
 enum StreamMsg {
     Data(Vec<u8>),
+    AuthPrompt,
+    Ready,
     Exit,
 }
 
 struct Shared {
     ring: VecDeque<u8>,
+    initial_output: VecDeque<u8>,
+    initial_attached: bool,
     subscribers: Vec<UnboundedSender<StreamMsg>>,
     attached: usize,
     detached_at: Option<Instant>,
+    startup_ready: bool,
+    auth_prompt: bool,
     exited: bool,
 }
 
@@ -87,6 +100,39 @@ impl Session {
                 writer.flush()
             }
             SessionIo::Remote(pty) => pty.write_input(data),
+        }
+    }
+
+    fn mark_startup_auth_prompt(&self) {
+        let subscribers = {
+            let mut shared = guard(&self.shared);
+            if shared.startup_ready || shared.auth_prompt {
+                return;
+            }
+            shared.auth_prompt = true;
+            shared.subscribers.clone()
+        };
+        for sender in subscribers {
+            let _ = sender.send(StreamMsg::AuthPrompt);
+        }
+    }
+
+    fn clear_startup_auth_prompt(&self) {
+        guard(&self.shared).auth_prompt = false;
+    }
+
+    fn mark_startup_ready(&self) {
+        let subscribers = {
+            let mut shared = guard(&self.shared);
+            if shared.startup_ready {
+                return;
+            }
+            shared.startup_ready = true;
+            shared.auth_prompt = false;
+            shared.subscribers.clone()
+        };
+        for sender in subscribers {
+            let _ = sender.send(StreamMsg::Ready);
         }
     }
 
@@ -234,17 +280,31 @@ fn spawn_session(
     rows: u16,
     ring_cap: usize,
 ) -> Result<Arc<Session>, String> {
+    let startup_pending = match &spec {
+        SpawnSpec::Local { prefill, .. } | SpawnSpec::Remote { prefill, .. } => prefill.is_some(),
+    };
     let shared = Arc::new(Mutex::new(Shared {
         ring: VecDeque::new(),
+        initial_output: VecDeque::new(),
+        initial_attached: false,
         subscribers: Vec::new(),
         attached: 0,
         detached_at: Some(Instant::now()),
+        startup_ready: !startup_pending,
+        auth_prompt: false,
         exited: false,
     }));
     let weak = Arc::downgrade(registry);
     let thread_id = id.to_string();
-    if let SpawnSpec::Remote { target, cols, rows } = spec {
-        let pty = crate::ssh::open_pty_login(&target, cols, rows)?;
+    if let SpawnSpec::Remote {
+        target,
+        cols,
+        rows,
+        cwd,
+        prefill,
+    } = spec
+    {
+        let (pty, needs_inject) = crate::ssh::open_pty_login(&target, cols, rows, cwd.as_deref())?;
         let reader = pty
             .output
             .try_clone()
@@ -253,6 +313,7 @@ fn spawn_session(
             io: SessionIo::Remote(pty),
             shared: Arc::clone(&shared),
         });
+        start_terminal_input(&session, cwd, needs_inject, prefill);
         std::thread::spawn(move || {
             reader_loop(thread_id, weak, Box::new(reader), shared, ring_cap)
         });
@@ -266,10 +327,10 @@ fn spawn_session(
             pixel_height: 0,
         })
         .map_err(|error| format!("PTY error: {error}"))?;
-    let SpawnSpec::Local = spec else {
+    let SpawnSpec::Local { cwd, prefill } = spec else {
         return Err("Terminal session kind mismatch".to_string());
     };
-    let builder = build_command()?;
+    let (builder, needs_inject) = build_command(cwd.as_deref())?;
     let child = pair
         .slave
         .spawn_command(builder)
@@ -291,8 +352,212 @@ fn spawn_session(
         },
         shared: Arc::clone(&shared),
     });
+    start_terminal_input(&session, cwd, needs_inject, prefill);
     std::thread::spawn(move || reader_loop(thread_id, weak, reader, shared, ring_cap));
     Ok(session)
+}
+
+fn start_terminal_input(
+    session: &Arc<Session>,
+    cwd: Option<String>,
+    needs_inject: bool,
+    prefill: Option<String>,
+) {
+    let cwd = cwd.filter(|_| needs_inject);
+    if cwd.is_none() && prefill.is_none() {
+        return;
+    }
+    let (tx, rx) = unbounded_channel();
+    let exited = {
+        let mut state = guard(&session.shared);
+        if state.exited {
+            true
+        } else {
+            state.subscribers.push(tx.clone());
+            false
+        }
+    };
+    if exited {
+        session.mark_startup_ready();
+        return;
+    }
+    let cleanup_tx = tx.clone();
+    let worker_session = Arc::clone(session);
+    let result = std::thread::Builder::new()
+        .name("harbor-term-startup".into())
+        .spawn(move || inject_terminal_input(worker_session, cwd, prefill, tx, rx));
+    if result.is_err() {
+        session.mark_startup_ready();
+        let mut state = guard(&session.shared);
+        state
+            .subscribers
+            .retain(|entry| !entry.same_channel(&cleanup_tx));
+    }
+}
+
+fn inject_terminal_input(
+    session: Arc<Session>,
+    cwd: Option<String>,
+    prefill: Option<String>,
+    tx: UnboundedSender<StreamMsg>,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<StreamMsg>,
+) {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut ready = true;
+    if let Some(cwd) = cwd {
+        if wait_for_shell_prompt(&session, &mut rx, deadline) {
+            let command = format!("\x15cd -- {}\r", crate::paths::posix_single_quote(&cwd));
+            ready = session.write_input(command.as_bytes()).is_ok();
+        } else {
+            ready = false;
+        }
+    }
+    if ready {
+        if let Some(prefill) = prefill {
+            if wait_for_shell_prompt(&session, &mut rx, deadline) {
+                let _ = session.write_input(prefill.as_bytes());
+            }
+        }
+    }
+    session.mark_startup_ready();
+    let mut state = guard(&session.shared);
+    state.subscribers.retain(|entry| !entry.same_channel(&tx));
+}
+
+fn wait_for_shell_prompt(
+    session: &Arc<Session>,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<StreamMsg>,
+    deadline: Instant,
+) -> bool {
+    let mut buf = Vec::new();
+    let mut last_data = Instant::now();
+    let mut auth_prompt_notified = false;
+    while Instant::now() < deadline {
+        if guard(&session.shared).exited {
+            return false;
+        }
+        match rx.try_recv() {
+            Ok(StreamMsg::Data(chunk)) => {
+                buf.extend_from_slice(&chunk);
+                if buf.len() > 16_384 {
+                    let overflow = buf.len() - 16_384;
+                    buf.drain(..overflow);
+                }
+                last_data = Instant::now();
+                auth_prompt_notified = false;
+            }
+            Ok(StreamMsg::AuthPrompt) | Ok(StreamMsg::Ready) => {}
+            Ok(StreamMsg::Exit) => return false,
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => return false,
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                if last_data.elapsed() >= Duration::from_millis(200) {
+                    let output = String::from_utf8_lossy(&buf);
+                    if looks_like_shell_prompt(&output) {
+                        session.clear_startup_auth_prompt();
+                        return true;
+                    }
+                    if !auth_prompt_notified && looks_like_auth_prompt(&output) {
+                        session.mark_startup_auth_prompt();
+                        auth_prompt_notified = true;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+    false
+}
+
+fn terminal_file_prefill(file_path: &str, cwd: Option<&str>) -> Option<String> {
+    let file_path = crate::paths::normalize_path(file_path)?;
+    if file_path == "/" || file_path.chars().any(|ch| ch.is_control()) {
+        return None;
+    }
+    let parent = crate::paths::parent_path(&file_path)?;
+    let value = if cwd == Some(parent.as_str()) {
+        format!("./{}", crate::paths::path_name(&file_path))
+    } else {
+        file_path
+    };
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if ch.is_ascii_alphanumeric()
+            || matches!(ch, '_' | '.' | '-' | '/')
+            || (!ch.is_ascii() && !ch.is_whitespace())
+        {
+            escaped.push(ch);
+        } else {
+            escaped.push('\\');
+            escaped.push(ch);
+        }
+    }
+    escaped.push(' ');
+    Some(escaped)
+}
+
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' {
+            match chars.peek() {
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if next.is_ascii_alphabetic() {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if next == '\u{7}' {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn looks_like_auth_prompt(text: &str) -> bool {
+    let cleaned = strip_ansi(text);
+    let line = cleaned
+        .lines()
+        .rev()
+        .find(|entry| !entry.trim().is_empty())
+        .unwrap_or("")
+        .trim_end()
+        .to_ascii_lowercase();
+    line.ends_with(':')
+        && (line.contains("login") || line.contains("username") || line.contains("password"))
+}
+
+fn looks_like_shell_prompt(text: &str) -> bool {
+    let cleaned = strip_ansi(text);
+    let line = cleaned
+        .lines()
+        .rev()
+        .find(|entry| !entry.trim().is_empty())
+        .unwrap_or("")
+        .trim_end();
+    if line.is_empty() {
+        return false;
+    }
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("login:") || lower.contains("password:") {
+        return false;
+    }
+    matches!(
+        line.chars().last(),
+        Some('#') | Some('$') | Some('%') | Some('>')
+    )
 }
 
 fn reader_loop(
@@ -310,6 +575,9 @@ fn reader_loop(
                 let chunk = buffer[..size].to_vec();
                 let mut state = guard(&shared);
                 ring_push(&mut state.ring, &chunk, ring_cap);
+                if !state.initial_attached {
+                    ring_push(&mut state.initial_output, &chunk, INITIAL_OUTPUT_CAP);
+                }
                 for sender in state.subscribers.iter() {
                     let _ = sender.send(StreamMsg::Data(chunk.clone()));
                 }
@@ -377,19 +645,27 @@ fn login_shell() -> CommandBuilder {
     command
 }
 
-fn build_command() -> Result<CommandBuilder, String> {
-    let mut builder =
-        if unsafe { libc::geteuid() } == 0 && std::path::Path::new("/bin/login").exists() {
-            CommandBuilder::new("/bin/login")
-        } else {
-            login_shell()
-        };
+fn build_command(cwd: Option<&str>) -> Result<(CommandBuilder, bool), String> {
+    let use_login = unsafe { libc::geteuid() } == 0 && std::path::Path::new("/bin/login").exists();
+    let mut builder = if use_login {
+        CommandBuilder::new("/bin/login")
+    } else {
+        login_shell()
+    };
     for (key, value) in std::env::vars() {
         builder.env(key, value);
     }
     builder.env("TERM", "xterm-256color");
     builder.env("COLORTERM", "truecolor");
-    Ok(builder)
+    let mut needs_inject = false;
+    if let Some(path) = cwd {
+        if use_login {
+            needs_inject = true;
+        } else {
+            builder.cwd(path);
+        }
+    }
+    Ok((builder, needs_inject))
 }
 
 fn remote_target(st: &AppState, device_id: &str) -> Result<crate::ssh::Target, String> {
@@ -420,7 +696,19 @@ pub async fn ws_endpoint(
         .map(str::trim)
         .filter(|value| !value.is_empty());
     let prefs = st.prefs();
-    let _ = params.path.as_deref();
+    let start_cwd = if prefs.terminal_open_cwd == 1 {
+        params
+            .path
+            .as_deref()
+            .and_then(crate::paths::normalize_path)
+    } else {
+        None
+    };
+    let file_path = params
+        .file
+        .as_deref()
+        .and_then(crate::paths::normalize_path)
+        .filter(|path| path.as_str() != "/");
     let ping = prefs.terminal_ping.clamp(5, 600) as u64;
     let idle = prefs.terminal_idle.max(0) as u64;
     let ring_cap = if prefs.terminal_replay == 1 {
@@ -429,13 +717,30 @@ pub async fn ws_endpoint(
         0
     };
     let spec = match device {
-        Some(device_id) => match remote_target(&st, device_id) {
-            Ok(target) => SpawnSpec::Remote { target, cols, rows },
-            Err(message) => {
-                return fail_status(StatusCode::SERVICE_UNAVAILABLE, 1, &message, Value::Null)
+        Some(device_id) => {
+            let prefill = file_path
+                .as_deref()
+                .and_then(|file| terminal_file_prefill(file, start_cwd.as_deref()));
+            match remote_target(&st, device_id) {
+                Ok(target) => SpawnSpec::Remote {
+                    target,
+                    cols,
+                    rows,
+                    cwd: start_cwd,
+                    prefill,
+                },
+                Err(message) => {
+                    return fail_status(StatusCode::SERVICE_UNAVAILABLE, 1, &message, Value::Null)
+                }
             }
-        },
-        None => SpawnSpec::Local,
+        }
+        None => {
+            let cwd = start_cwd.filter(|path| std::path::Path::new(path).is_dir());
+            let prefill = file_path
+                .as_deref()
+                .and_then(|file| terminal_file_prefill(file, cwd.as_deref()));
+            SpawnSpec::Local { cwd, prefill }
+        }
     };
     let session = match attach_session(&st.terminal, id, spec, cols, rows, ring_cap, idle) {
         Ok(session) => session,
@@ -451,13 +756,24 @@ pub async fn ws_endpoint(
 async fn ws_loop(session: Arc<Session>, socket: WebSocket, ping_secs: u64) {
     let (mut socket_tx, mut socket_rx) = socket.split();
     let (out_tx, mut out_rx) = unbounded_channel::<StreamMsg>();
-    let (replay, exited) = {
+    let (replay, exited, startup_ready, auth_prompt) = {
         let mut shared = guard(&session.shared);
         shared.subscribers.push(out_tx.clone());
         shared.attached += 1;
         shared.detached_at = None;
-        let replay: Vec<u8> = shared.ring.iter().copied().collect();
-        (replay, shared.exited)
+        let replay: Vec<u8> = if shared.ring.is_empty() {
+            shared.initial_output.iter().copied().collect()
+        } else {
+            shared.ring.iter().copied().collect()
+        };
+        shared.initial_attached = true;
+        shared.initial_output.clear();
+        (
+            replay,
+            shared.exited,
+            shared.startup_ready,
+            shared.auth_prompt,
+        )
     };
     if !replay.is_empty()
         && socket_tx
@@ -475,6 +791,24 @@ async fn ws_loop(session: Arc<Session>, socket: WebSocket, ping_secs: u64) {
         session.detach(&out_tx);
         return;
     }
+    if startup_ready
+        && socket_tx
+            .send(Message::Text(r#"{"type":"ready"}"#.into()))
+            .await
+            .is_err()
+    {
+        session.detach(&out_tx);
+        return;
+    }
+    if auth_prompt
+        && socket_tx
+            .send(Message::Text(r#"{"type":"auth"}"#.into()))
+            .await
+            .is_err()
+    {
+        session.detach(&out_tx);
+        return;
+    }
     let ping_interval = Duration::from_secs(ping_secs);
     let rx_limit = std::cmp::max(Duration::from_secs(60), ping_interval * 5 / 2);
     let mut ping = tokio::time::interval(ping_interval);
@@ -485,6 +819,9 @@ async fn ws_loop(session: Arc<Session>, socket: WebSocket, ping_secs: u64) {
             incoming = socket_rx.next() => match incoming {
                 Some(Ok(Message::Binary(data))) => {
                     last_seen = Instant::now();
+                    if data.iter().any(|byte| matches!(*byte, b'\r' | b'\n')) {
+                        session.clear_startup_auth_prompt();
+                    }
                     let _ = session.write_input(&data);
                 }
                 Some(Ok(Message::Text(text))) => {
@@ -511,6 +848,16 @@ async fn ws_loop(session: Arc<Session>, socket: WebSocket, ping_secs: u64) {
             outgoing = out_rx.recv() => match outgoing {
                 Some(StreamMsg::Data(chunk)) => {
                     if socket_tx.send(Message::Binary(chunk.into())).await.is_err() {
+                        break;
+                    }
+                }
+                Some(StreamMsg::AuthPrompt) => {
+                    if socket_tx.send(Message::Text(r#"{"type":"auth"}"#.into())).await.is_err() {
+                        break;
+                    }
+                }
+                Some(StreamMsg::Ready) => {
+                    if socket_tx.send(Message::Text(r#"{"type":"ready"}"#.into())).await.is_err() {
                         break;
                     }
                 }
@@ -592,7 +939,8 @@ mod tests {
 
     #[test]
     fn local_command_prefers_login_shell() {
-        let builder = build_command().unwrap();
+        let (builder, inject) = build_command(None).unwrap();
+        assert!(!inject);
         assert_eq!(
             builder.get_env("TERM"),
             Some(std::ffi::OsStr::new("xterm-256color"))
@@ -600,6 +948,8 @@ mod tests {
         let program = builder.get_argv()[0].to_string_lossy().to_string();
         if unsafe { libc::geteuid() } == 0 && std::path::Path::new("/bin/login").exists() {
             assert_eq!(program, "/bin/login");
+            let (_, with_cwd) = build_command(Some("/tmp")).unwrap();
+            assert!(with_cwd);
         } else {
             assert!(
                 program.ends_with("sh") || program.ends_with("bash") || program.ends_with("zsh")
@@ -612,6 +962,54 @@ mod tests {
                     .as_deref(),
                 Some("-l")
             );
+            let (_, with_cwd) = build_command(Some("/tmp")).unwrap();
+            assert!(!with_cwd);
         }
+    }
+
+    #[test]
+    fn terminal_file_prefill_uses_the_current_directory_and_leaves_an_editable_space() {
+        assert_eq!(
+            terminal_file_prefill("/tmp/myfile.bin", Some("/tmp")).as_deref(),
+            Some("./myfile.bin ")
+        );
+        assert_eq!(
+            terminal_file_prefill("/tmp/a b", Some("/tmp")).as_deref(),
+            Some("./a\\ b ")
+        );
+        assert_eq!(
+            terminal_file_prefill("/tmp/o'clock", Some("/tmp")).as_deref(),
+            Some("./o\\'clock ")
+        );
+        assert_eq!(
+            terminal_file_prefill("/tmp/$(touch x);file", Some("/tmp")).as_deref(),
+            Some("./\\$\\(touch\\ x\\)\\;file ")
+        );
+        assert_eq!(
+            terminal_file_prefill("/tmp/a b", None).as_deref(),
+            Some("/tmp/a\\ b ")
+        );
+        assert!(terminal_file_prefill("/tmp/a\nb", Some("/tmp")).is_none());
+    }
+
+    #[test]
+    fn auth_prompts_are_detected_without_matching_shell_prompts() {
+        assert!(looks_like_auth_prompt("OpenWrt login: "));
+        assert!(looks_like_auth_prompt("Username: "));
+        assert!(looks_like_auth_prompt("root@host's password: "));
+        assert!(looks_like_auth_prompt("\u{1b}[31mPassword:\u{1b}[0m "));
+        assert!(!looks_like_auth_prompt("root@OpenWrt:~# "));
+        assert!(!looks_like_auth_prompt("login: root"));
+    }
+
+    #[test]
+    fn shell_prompt_ignores_login_and_ansi() {
+        assert!(!looks_like_shell_prompt("OpenWrt login: "));
+        assert!(!looks_like_shell_prompt("Password: "));
+        assert!(looks_like_shell_prompt("root@OpenWrt:~# "));
+        assert!(looks_like_shell_prompt(
+            "\u{1b}[1;32mroot@host\u{1b}[0m:\u{1b}[1;34m~\u{1b}[0m# "
+        ));
+        assert!(looks_like_shell_prompt("user@host:~$"));
     }
 }

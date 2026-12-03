@@ -805,15 +805,32 @@
     HF.ensure_system_access = function ensure_system_access(path, deviceId, force) {
         deviceId = deviceId || '';
         if (!HF.is_system_folder(path) && !force) return Promise.resolve(true);
+        function accessCache() {
+            if (!HF.state.system_access_by_device || typeof HF.state.system_access_by_device !== 'object') {
+                HF.state.system_access_by_device = Object.create(null);
+            }
+            return HF.state.system_access_by_device;
+        }
         function markAllowed(allowed, scope) {
-            HF.state.preferences.system_access_active = allowed ? 1 : 0;
-            HF.state.system_access_scope = allowed ? (scope || HF.system_folder_scope(path)) : '';
-            HF.state.system_access_device = allowed ? deviceId : '';
+            var cache = accessCache();
+            var grantedScope = scope || HF.system_folder_scope(path);
+            if (allowed) cache[deviceId] = grantedScope;
+            else delete cache[deviceId];
+            HF.state.preferences.system_access_active = Object.keys(cache).length ? 1 : 0;
+            if (allowed) {
+                HF.state.system_access_scope = grantedScope;
+                HF.state.system_access_device = deviceId;
+            } else if (HF.state.system_access_device === deviceId) {
+                var devices = Object.keys(cache);
+                var fallback = devices.length ? devices[devices.length - 1] : '';
+                HF.state.system_access_device = fallback;
+                HF.state.system_access_scope = fallback ? cache[fallback] : '';
+            }
         }
         return new Promise(function(resolve) {
             HF.request_json(HF.api.system_access_status, { path: path, device_id: deviceId }, function(data) {
                 if (data.allowed) { markAllowed(true, data.scope); resolve(true); return; }
-                if (HF.state.system_access_device === deviceId) markAllowed(false);
+                markAllowed(false);
                 HF.prompt_credentials({
                     title: 'Security verification',
                     message: path + (deviceId ? ' · ' + deviceId : ''),
@@ -857,7 +874,7 @@
                 resolve(false);
             });
         });
-    }
+    };
 
     HF.with_system_access = function with_system_access(path, deviceId, fn) {
         HF.ensure_system_access(path, deviceId || '').then(function(allowed) {
@@ -875,12 +892,18 @@
             dataType: 'json',
             data: data
         });
-        if (!keepPath && HF.state.system_access_device === deviceId) {
-            HF.state.preferences.system_access_active = 0;
-            HF.state.system_access_scope = '';
-            HF.state.system_access_device = '';
+        if (!keepPath) {
+            var cache = HF.state.system_access_by_device || (HF.state.system_access_by_device = Object.create(null));
+            delete cache[deviceId];
+            HF.state.preferences.system_access_active = Object.keys(cache).length ? 1 : 0;
+            if (HF.state.system_access_device === deviceId) {
+                var devices = Object.keys(cache);
+                var fallback = devices.length ? devices[devices.length - 1] : '';
+                HF.state.system_access_device = fallback;
+                HF.state.system_access_scope = fallback ? cache[fallback] : '';
+            }
         }
-    }
+    };
 
     window.addEventListener('beforeunload', function() {
         var current = HF.state.current;
@@ -895,8 +918,12 @@
         var scope = HF.system_folder_scope(path);
         if (!scope) return true;
         if (deviceId === undefined) deviceId = HF.state.current && HF.state.current.device_id || '';
-        return HF.state.preferences.system_access_active === 1 && HF.state.system_access_device === deviceId &&
-            (HF.state.system_access_scope === '*' || HF.state.system_access_scope === scope);
+        var cache = HF.state.system_access_by_device || Object.create(null);
+        var grantedScope = cache[deviceId];
+        if (grantedScope === undefined && HF.state.preferences.system_access_active === 1 && HF.state.system_access_device === deviceId) {
+            grantedScope = HF.state.system_access_scope;
+        }
+        return grantedScope === '*' || grantedScope === scope;
     }
 
     HF.can_modify_item = function can_modify_item(item) {
@@ -977,8 +1004,8 @@
         return HF.can_upload_to_path(path) || HF.is_system_folder(path);
     };
 
-    HF.get_system_block_reason = function get_system_block_reason(path) {
-        return !HF.can_modify_system_path(path) ? HF.labels.system_folder_blocked : '';
+    HF.get_system_block_reason = function get_system_block_reason(path, deviceId) {
+        return !HF.can_modify_system_path(path, deviceId) ? HF.labels.system_folder_blocked : '';
     }
 
     HF.set_button_state = function set_button_state(id, disabled, reason) {
@@ -1028,7 +1055,7 @@
         } else if (line_numbers_value === 0) {
             HF.state.preferences.show_line_numbers = 0;
         }
-        HF.state.preferences.home_dir = data && data.home_dir ? String(data.home_dir) : '/tmp/root';
+        HF.state.preferences.home_dir = data && data.home_dir ? String(data.home_dir) : '/root/harbor';
         if (mirror_value === 'auto' || mirror_value === 'cloudflare' || mirror_value === 'gitee' || mirror_value === 'github' || mirror_value === 'gitlab') {
             HF.state.preferences.update_mirror = mirror_value;
         }
@@ -1057,6 +1084,7 @@
             HF.state.preferences.terminal_ring_kb = Math.min(4096, Math.max(16, Math.round(Number(data.terminal_ring_kb)) || 256));
         }
         if (data && data.terminal_replay != null) HF.state.preferences.terminal_replay = Number(data.terminal_replay) === 0 ? 0 : 1;
+        if (data && data.terminal_open_cwd != null) HF.state.preferences.terminal_open_cwd = Number(data.terminal_open_cwd) === 0 ? 0 : 1;
         HF.state.view_mode = HF.value_to_view_mode(HF.state.preferences.view_mode);
         HF.apply_editor_wrap_to_windows();
         HF.apply_line_numbers_to_windows();
@@ -1098,7 +1126,7 @@
                 options.window_height : HF.state.preferences.window_height;
             payload.window_target = options && options.window_target === 'mobile' ? 'mobile' : 'desktop';
         } else if (section === 'terminal') {
-            ['terminal_ping', 'terminal_idle', 'terminal_ring_kb', 'terminal_replay'].forEach(function(key) {
+            ['terminal_ping', 'terminal_idle', 'terminal_ring_kb', 'terminal_replay', 'terminal_open_cwd'].forEach(function(key) {
                 if (options[key] !== undefined) payload[key] = options[key];
             });
         } else {
@@ -5588,16 +5616,18 @@
                 image.alt = '';
                 button.appendChild(image);
                 button.appendChild(HF.Util.createElement('span', '', item.name));
-                HF.set_button_state(button, !HF.can_modify_system_path(item.path) && !HF.is_system_folder(item.path), HF.get_system_block_reason(item.path));
+                var targetDevice = picker.device_id || '';
+                HF.set_button_state(button, !HF.can_modify_system_path(item.path, targetDevice) && !HF.is_system_folder(item.path), HF.get_system_block_reason(item.path, targetDevice));
                 button.addEventListener('click', function() { HF.load_target_directory(item.path); });
                 list.appendChild(button);
             });
         }, failed, active);
         function finish() {
             var current = HF.state.target_path;
+            var targetDevice = picker.device_id || '';
             var reason = '';
             if (current) {
-                if (!HF.can_modify_system_path(current) && !HF.is_system_folder(current)) reason = HF.get_system_block_reason(current);
+                if (!HF.can_modify_system_path(current, targetDevice) && !HF.is_system_folder(current)) reason = HF.get_system_block_reason(current, targetDevice);
                 else if (!HF.state.target_has_operation_space) reason = HF.labels.space_less_than_50mb;
             }
             HF.set_button_state('fm_target_confirm', !current || !!reason, reason);
@@ -5737,13 +5767,16 @@
         var path = HF.state.target_path;
         if (!picker || !path || document.getElementById('fm_target_confirm').disabled) return;
         if (HF.state.target_has_operation_space === false) return;
-        if (!HF.can_modify_system_path(path)) {
+        var targetDevice = picker.device_id || '';
+        if (!HF.can_modify_system_path(path, targetDevice)) {
             if (!HF.is_system_folder(path)) return;
-            HF.with_system_access(path, picker.device_id || '', function() { HF.confirm_transfer(); });
+            HF.with_system_access(path, targetDevice, function() {
+                if (HF.state.target_picker === picker) HF.confirm_transfer();
+            });
             return;
         }
         HF.close_target_dialog();
-        picker.accept(path, picker.device_id || '', picker.device_revision || '');
+        picker.accept(path, targetDevice, picker.device_revision || '');
     }
 
     HF.trigger_upload = function trigger_upload(target_dir, target_label, directory) {
@@ -6176,7 +6209,12 @@
         var fields = HF.package_install_fields(task, job ? job.item : HF.state.install_item);
         if (job) fields.title = (HF.remote_device_name ? HF.remote_device_name(job.owner.device_id) : job.owner.device_id || HF.labels.this_pc) + ' · ' + (task.state === 'missing' ? HF.labels.install : fields.title);
         document.getElementById('fm_package_install_start').style.display = task.state === 'missing' ? '' : 'none';
-        Object.keys(fields).forEach(function(key) { document.getElementById('fm_package_install_' + key).textContent = fields[key]; });
+        Object.keys(fields).forEach(function(key) {
+            var node = document.getElementById('fm_package_install_' + key);
+            if (node) node.textContent = fields[key];
+        });
+        var log_node = document.getElementById('fm_package_install_log');
+        if (log_node) log_node.scrollTop = log_node.scrollHeight;
         document.getElementById('fm_package_install_close').disabled = !task.done;
         document.getElementById('fm_package_install_done').disabled = !task.done;
     }
@@ -6294,7 +6332,7 @@
         };
         job.start = function() {
             if (job.data.state !== 'missing') return;
-            job.data = Object.assign({}, job.data, { done: false, state: 'running', message: HF.labels.install_running });
+            job.data = Object.assign({}, job.data, { done: false, state: 'running', message: HF.labels.install_running, log: job.data.log || HF.labels.install_running });
             HF.update_package_install_view(job.data);
             if (options.on_start) options.on_start(job);
             function started(data) {
@@ -6303,7 +6341,10 @@
                 else if (!job.data.done && !job.checking) failed(new Error(HF.labels.task_status_unknown));
             }
             function failed(error) {
-                job.update({ done: true, success: false, state: error && error.uncertain ? 'unknown' : 'failed', message: error && error.message || error || HF.labels.install_failed });
+                var message = error && error.message || error || HF.labels.install_failed;
+                var log = job.data.log && job.data.log !== HF.labels.no_log_yet ? job.data.log : '';
+                if (log && log.charAt(log.length - 1) !== '\n') log += '\n';
+                job.update({ done: true, success: false, state: error && error.uncertain ? 'unknown' : 'failed', message: message, log: log + message });
             }
             if (options.start) options.start(started, failed);
             else HF.request_write(HF.file_endpoint(options.action || 'tool_install_start', owner), options.params || { tool: options.tool }, '', started, failed, { quietError: true });

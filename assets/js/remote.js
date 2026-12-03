@@ -1070,12 +1070,18 @@
     var localTerminal = HF.open_terminal;
     HF.open_terminal = function(item) {
         var owner = HF.file_context(item && item.device_id !== undefined ? item : HF.state.current);
+        var prefillFile = item && item.type !== 'directory' && item.path ? item.path : '';
         if (!owner.device_id) return localTerminal(item);
         owner.path = HF.resolve_terminal_target(item).path;
         HF.hide_context_menus(); HF.hide_details();
         var d = devices.get(owner.device_id);
         if (!d || d.revision !== owner.device_revision) return HF.set_error_status(label('stale_device'));
-        return HF.create_terminal_window({ owner: owner, host: d.host, title: d.name + ' · ' + HF.labels.terminal });
+        return HF.create_terminal_window({
+            owner: owner,
+            host: d.host,
+            title: d.name + ' · ' + HF.labels.terminal,
+            prefillFile: prefillFile
+        });
     };
     if (HF.SystemWindows) HF.SystemWindows.open_terminal = HF.open_terminal;
     var preparingFiles = new Map(), preparedFiles = new Map();

@@ -64,7 +64,7 @@
         if (theme_select) theme_select.value = HF.state.preferences.theme || 'auto';
         var full_width = document.getElementById('fm_settings_full_width');
         if (full_width) full_width.checked = HF.state.preferences.full_width !== 0;
-        document.getElementById('fm_settings_home_dir').value = HF.state.preferences.home_dir || '/tmp/root';
+        document.getElementById('fm_settings_home_dir').value = HF.state.preferences.home_dir || '/root/harbor';
         document.getElementById('fm_settings_show_hidden').checked = HF.state.preferences.show_hidden_files === 1;
         document.getElementById('fm_settings_thumbnails').checked = HF.state.preferences.enable_thumbnails === 1;
         document.getElementById('fm_settings_auto_indent').checked = HF.state.preferences.editor_auto_indent === 1;
@@ -75,6 +75,7 @@
         document.getElementById('fm_settings_terminal_idle').value = String(HF.state.preferences.terminal_idle != null ? HF.state.preferences.terminal_idle : 300);
         document.getElementById('fm_settings_terminal_ring').value = String(HF.state.preferences.terminal_ring_kb != null ? HF.state.preferences.terminal_ring_kb : 256);
         document.getElementById('fm_settings_terminal_replay').checked = HF.state.preferences.terminal_replay !== 0;
+        document.getElementById('fm_settings_terminal_open_cwd').checked = HF.state.preferences.terminal_open_cwd !== 0;
         document.getElementById('fm_settings_restore_last_directory').checked = HF.state.preferences.restore_last_directory === 1;
     }
 
@@ -93,7 +94,7 @@
 
     HF.save_basic_settings_dialog = function save_basic_settings_dialog() {
         var next_view_mode = Number(document.getElementById('fm_settings_view_mode').value);
-        var next_home_dir = HF.Util.trim(document.getElementById('fm_settings_home_dir').value || '') || '/tmp/root';
+        var next_home_dir = HF.Util.trim(document.getElementById('fm_settings_home_dir').value || '') || '/root/harbor';
         var next_show_hidden = document.getElementById('fm_settings_show_hidden').checked ? 1 : 0;
         var next_thumbnails = document.getElementById('fm_settings_thumbnails').checked ? 1 : 0;
         var next_restore_dir = document.getElementById('fm_settings_restore_last_directory').checked ? 1 : 0;
@@ -119,7 +120,7 @@
     HF.save_editor_settings_dialog = function save_editor_settings_dialog() {
         var save = document.getElementById('fm_settings_editor_save');
         if (save.disabled) return;
-        var controls = ['fm_settings_auto_indent', 'fm_settings_auto_wrap', 'fm_settings_prism', 'fm_settings_line_numbers', 'fm_settings_editor_save', 'fm_settings_editor_cancel'].map(function(id) { return document.getElementById(id); });
+        var controls = ['fm_settings_auto_indent', 'fm_settings_auto_wrap', 'fm_settings_prism', 'fm_settings_line_numbers', 'fm_settings_editor_save'].map(function(id) { return document.getElementById(id); });
         var record = document.getElementById('fm_settings_dialog')._fmWindow;
         var before = record && record.before_close;
         if (record) record.before_close = function() { return false; };
@@ -136,11 +137,12 @@
     HF.save_terminal_settings_dialog = function save_terminal_settings_dialog() {
         var save = document.getElementById('fm_settings_terminal_save');
         if (save.disabled) return;
-        var controls = ['fm_settings_terminal_ping', 'fm_settings_terminal_idle', 'fm_settings_terminal_ring', 'fm_settings_terminal_replay', 'fm_settings_terminal_save', 'fm_settings_terminal_cancel'].map(function(id) { return document.getElementById(id); });
+        var controls = ['fm_settings_terminal_ping', 'fm_settings_terminal_idle', 'fm_settings_terminal_ring', 'fm_settings_terminal_replay', 'fm_settings_terminal_open_cwd', 'fm_settings_terminal_save'].map(function(id) { return document.getElementById(id); });
         var ping = Math.min(600, Math.max(5, Math.round(Number(document.getElementById('fm_settings_terminal_ping').value) || 30)));
         var idle = Math.min(86400, Math.max(0, Math.round(Number(document.getElementById('fm_settings_terminal_idle').value) || 0)));
         var ring = Math.min(4096, Math.max(16, Math.round(Number(document.getElementById('fm_settings_terminal_ring').value) || 256)));
         var replay = document.getElementById('fm_settings_terminal_replay').checked ? 1 : 0;
+        var open_cwd = document.getElementById('fm_settings_terminal_open_cwd').checked ? 1 : 0;
         document.getElementById('fm_settings_terminal_ping').value = String(ping);
         document.getElementById('fm_settings_terminal_idle').value = String(idle);
         document.getElementById('fm_settings_terminal_ring').value = String(ring);
@@ -157,7 +159,8 @@
             terminal_ping: ping,
             terminal_idle: idle,
             terminal_ring_kb: ring,
-            terminal_replay: replay
+            terminal_replay: replay,
+            terminal_open_cwd: open_cwd
         }, HF.labels.settings_saved, finish, finish);
     };
 
@@ -185,6 +188,7 @@
 
     HF.create_terminal_window = function create_terminal_window(options) {
         var owner = HF.file_context(options.owner || {});
+        var prefillFile = options.prefillFile || '';
         var fields = Object.create(null), closed = false;
         var session = 'term-' + Math.random().toString(36).slice(2, 12) + Math.random().toString(36).slice(2, 12);
         var panel = document.getElementById('fm_terminal_dialog').querySelector('.fm-terminal-shell').cloneNode(true);
@@ -206,6 +210,7 @@
             var parts = ['session=' + encodeURIComponent(session)];
             if (owner.device_id) parts.push('device=' + encodeURIComponent(owner.device_id));
             if (owner.path) parts.push('path=' + encodeURIComponent(owner.path));
+            if (prefillFile) parts.push('file=' + encodeURIComponent(prefillFile));
             return '/assets/terminal.html?' + parts.join('&');
         }
         var reconnect = HF.window_manager.add_control(controls, 'reconnect', '', HF.labels.refresh, function() { connect(); });
@@ -235,7 +240,12 @@
 
     HF.open_terminal = function open_terminal(item) {
         HF.hide_context_menus(); HF.hide_details();
-        return HF.create_terminal_window({ owner: HF.resolve_terminal_target(item), title: HF.labels.terminal });
+        var prefillFile = item && item.type !== 'directory' && item.path ? item.path : '';
+        return HF.create_terminal_window({
+            owner: HF.resolve_terminal_target(item),
+            title: HF.labels.terminal,
+            prefillFile: prefillFile
+        });
     };
 
     HF.close_package_install = function close_package_install() {

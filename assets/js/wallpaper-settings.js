@@ -442,7 +442,6 @@
     }
     HF.bind_theme_settings = function bind_theme_settings() {
         on('fm_settings_theme_save', 'click', function () { HF.save_theme_settings(); });
-        on('fm_settings_theme_cancel', 'click', function () { HF.close_modal(); });
         on('fm_settings_wallpaper_next', 'click', function () { HF.wallpaper_next_batch(); });
         on('fm_settings_wallpaper_remove', 'click', function () { HF.remove_wallpaper(); });
         on('fm_settings_wallpaper_upload', 'click', function () {

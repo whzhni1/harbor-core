@@ -45,6 +45,22 @@ html[data-harbor-file-manager] .fm-window-managed{
     border-radius: 8px;
 }
 
+.fm-window-managed.fm-window-maximized > .fm-window-titlebar,
+.fm-window-managed.fm-window-maximized > .fm-dialog-header{
+    position: absolute;
+    top: 0;
+    right: 0;
+    left: 0;
+    z-index: 40;
+    transition: transform 0.2s ease;
+}
+
+.fm-window-managed.fm-window-maximized.is-chrome-hidden > .fm-window-titlebar,
+.fm-window-managed.fm-window-maximized.is-chrome-hidden > .fm-dialog-header{
+    transform: translateY(-100%);
+    pointer-events: none;
+}
+
 .fm-window-titlebar{
     display: flex;
     flex: 0 0 auto;
@@ -59,6 +75,7 @@ html[data-harbor-file-manager] .fm-window-managed{
     touch-action: none;
     user-select: none;
     -webkit-user-select: none;
+    -webkit-touch-callout: none;
 }
 
 .fm-window-title{
@@ -113,6 +130,16 @@ html[data-harbor-file-manager] .fm-window-managed{
     color: #ffffff;
 }
 
+.fm-window-control:disabled{
+    cursor: default;
+    opacity: 0.42;
+}
+
+.fm-window-control:disabled:hover{
+    background: transparent;
+    color: var(--fm-muted);
+}
+
 .fm-window-control-symbol{
     display: block;
     line-height: 1;
@@ -128,6 +155,22 @@ html[data-harbor-file-manager] .fm-window-managed{
     height: 14px;
     flex: 0 0 14px;
     transform: none;
+}
+
+.fm-window-control[data-window-action="playlist"] .fm-window-control-symbol{
+    width: 14px;
+    height: 12px;
+    flex: 0 0 14px;
+    transform: none;
+    background:
+        linear-gradient(currentColor, currentColor) 0 0 / 100% 2px no-repeat,
+        linear-gradient(currentColor, currentColor) 0 50% / 100% 2px no-repeat,
+        linear-gradient(currentColor, currentColor) 0 100% / 100% 2px no-repeat;
+}
+
+.fm-window-control[data-window-action="playlist"].is-active{
+    background: var(--fm-hover);
+    color: var(--fm-accent);
 }
 
 .fm-window-titlebar .fm-dialog-close{
@@ -175,6 +218,9 @@ html[data-harbor-file-manager] .fm-window-managed{
     position: absolute;
     z-index: 20;
     touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
 }
 
 .fm-window-resize-n,
@@ -213,6 +259,7 @@ html[data-harbor-file-manager] body.fm-window-dragging .fm-window-managed *{
     cursor: move;
     user-select: none;
     -webkit-user-select: none;
+    -webkit-touch-callout: none;
 }
 
 html[data-harbor-file-manager] body.fm-window-resizing,
@@ -220,6 +267,7 @@ html[data-harbor-file-manager] body.fm-window-resizing *,
 html[data-harbor-file-manager] body.fm-window-resizing .fm-window-managed *{
     user-select: none;
     -webkit-user-select: none;
+    -webkit-touch-callout: none;
 }
 
 .fm-window-taskbar{

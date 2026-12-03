@@ -6,18 +6,22 @@ use std::sync::OnceLock;
 
 include!(concat!(env!("OUT_DIR"), "/assets_gen.rs"));
 
-fn find(path: &str) -> Option<(&'static [u8], &'static str)> {
+fn find(path: &str) -> Option<(&'static [u8], &'static str, bool)> {
     let key = path.trim_start_matches('/');
     let key = key.strip_prefix("assets/").unwrap_or(key);
     ASSETS
         .iter()
-        .find(|(name, _, _)| *name == key)
-        .map(|(_, bytes, mime)| (*bytes, *mime))
+        .find(|(name, _, _, _)| *name == key)
+        .map(|(_, bytes, mime, gzipped)| (*bytes, *mime, *gzipped))
 }
 
 fn mime_for(path: &str) -> &'static str {
-    let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-    match ext.as_str() {
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    if name == "license" || name.starts_with("license.") {
+        return "text/plain; charset=UTF-8";
+    }
+    let ext = name.rsplit('.').next().unwrap_or("");
+    match ext {
         "html" | "htm" => "text/html; charset=UTF-8",
         "js" => "application/javascript; charset=UTF-8",
         "css" => "text/css; charset=UTF-8",
@@ -130,6 +134,17 @@ pub fn serve_bytes(
     mime: &'static str,
     cache: &str,
 ) -> Response {
+    serve_bytes_encoded(headers, method, bytes, mime, cache, false)
+}
+
+fn serve_bytes_encoded(
+    headers: &HeaderMap,
+    method: &Method,
+    bytes: &[u8],
+    mime: &'static str,
+    cache: &str,
+    gzipped: bool,
+) -> Response {
     let bytes_len = bytes.len();
     let etag = format!("\"{}-{}\"", version_tag(), bytes_len);
     if let Some(inm) = headers
@@ -145,25 +160,23 @@ pub fn serve_bytes(
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
         }
     }
-    if method == Method::HEAD {
-        return Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, mime)
-            .header(header::CONTENT_LENGTH, bytes.len().to_string())
-            .header(header::ETAG, etag)
-            .header(header::CACHE_CONTROL, cache)
-            .header("X-Asset-Source", "embedded")
-            .body(Body::empty())
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-    }
-    Response::builder()
+    let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, mime)
         .header(header::CONTENT_LENGTH, bytes_len.to_string())
         .header(header::ETAG, etag)
         .header(header::CACHE_CONTROL, cache)
         .header("X-Asset-Source", "embedded")
-        .header("X-Content-Type-Options", "nosniff")
+        .header("X-Content-Type-Options", "nosniff");
+    if gzipped {
+        builder = builder.header(header::CONTENT_ENCODING, "gzip");
+    }
+    if method == Method::HEAD {
+        return builder
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+    builder
         .body(Body::from(bytes.to_vec()))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
@@ -184,15 +197,55 @@ pub async fn serve_asset(headers: &HeaderMap, method: &Method, path: &str) -> Re
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
 
-    let (bytes, mime) = match find(path) {
-        Some((bytes, mime)) => (bytes.to_vec(), mime),
+    let (bytes, mime, gzipped) = match find(path) {
+        Some((bytes, mime, gzipped)) => (bytes, mime, gzipped),
         None => return (StatusCode::NOT_FOUND, "not found").into_response(),
     };
-    let bytes = maybe_inject_badge(bytes, path);
     let cache = if path.ends_with("index.html") || path.ends_with("login.html") {
         "no-cache"
     } else {
         IMMUTABLE
     };
+    if gzipped {
+        return serve_bytes_encoded(headers, method, bytes, mime, cache, true);
+    }
+    let bytes = maybe_inject_badge(bytes.to_vec(), path);
     serve_bytes(headers, method, &bytes, mime, cache)
+}
+
+#[cfg(test)]
+pub fn asset_utf8(name: &str) -> String {
+    let (bytes, _, gzipped) = find(name).unwrap_or_else(|| panic!("missing asset {name}"));
+    let raw = if gzipped {
+        gunzip(bytes)
+    } else {
+        bytes.to_vec()
+    };
+    String::from_utf8(raw).unwrap_or_else(|error| panic!("{name}: {error}"))
+}
+
+#[cfg(test)]
+fn gunzip(data: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("gzip")
+        .args(["-dc"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("gzip is required to decode compressed assets in tests");
+    child
+        .stdin
+        .as_mut()
+        .expect("gzip stdin")
+        .write_all(data)
+        .expect("gzip stdin write");
+    let output = child.wait_with_output().expect("gzip wait");
+    assert!(
+        output.status.success(),
+        "gzip -dc failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
 }

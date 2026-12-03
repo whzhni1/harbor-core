@@ -835,10 +835,6 @@ async fn builtin_wallpaper(
     headers: HeaderMap,
     method: Method,
 ) -> Response {
-    if matches!(key.as_str(), "img1" | "img2") {
-        let path = format!("assets/wallpapers/{key}.jpg");
-        return web::serve_asset(&headers, &method, &path).await;
-    }
     match wallpapers::svg(&key) {
         Some(svg) => web::serve_bytes(
             &headers,
@@ -925,16 +921,20 @@ async fn io_endpoint(State(st): State<Arc<AppState>>, req: Request) -> Response 
             );
         };
         params.merge(form);
-        if let Some(path) = &path_suffix {
-            params.set("path", path);
+        if params.get("path").filter(|path| !path.is_empty()).is_none() {
+            if let Some(path) = &path_suffix {
+                params.set("path", path);
+            }
         }
         if path_suffix.is_some() && params.get("mode").is_none() {
             params.set("mode", "download");
         }
         (Request::from_parts(parts, Body::empty()), params)
     } else {
-        if let Some(path) = &path_suffix {
-            params.set("path", path);
+        if params.get("path").filter(|path| !path.is_empty()).is_none() {
+            if let Some(path) = &path_suffix {
+                params.set("path", path);
+            }
         }
         if path_suffix.is_some() && params.get("mode").is_none() {
             params.set("mode", "download");

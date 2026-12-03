@@ -1785,15 +1785,26 @@ fn byte_path_contains(root: &[u8], path: &[u8]) -> bool {
     path == root || (path.len() > root.len() && path.starts_with(root) && path[root.len()] == b'/')
 }
 
-fn ensure_no_nested_mounts(side: &Side<'_>, names: &[String]) -> RResult<()> {
+fn mountinfo_escape(path: &str) -> String {
+    path.replace('\\', "\\134")
+        .replace(' ', "\\040")
+        .replace('\t', "\\011")
+        .replace('\n', "\\012")
+}
+
+fn resolved_side_directory(side: &Side<'_>) -> RResult<String> {
     let target = match side {
         Side::Remote { target, .. } => Some(*target),
         Side::Local { .. } => None,
     };
-    let physical = resolve_policy_paths(target, &[side.dir().to_string()])?
+    resolve_policy_paths(target, &[side.dir().to_string()])?
         .into_iter()
         .next()
-        .ok_or_else(|| RemoteError::new("Cannot resolve transfer directory"))?;
+        .ok_or_else(|| RemoteError::new("Cannot resolve transfer directory"))
+}
+
+fn ensure_no_nested_mounts(side: &Side<'_>, names: &[String]) -> RResult<()> {
+    let physical = resolved_side_directory(side)?;
     let raw = side
         .run("cat /proc/self/mountinfo", Some(30))
         .map_err(|_| RemoteError::new("Cannot safely inspect the filesystem mount layout"))?;
@@ -4095,9 +4106,21 @@ fn transfer_error(mut error: RemoteError, stage: Option<&str>) -> RemoteError {
     error
 }
 
+#[cfg(test)]
 fn staged_publish_line(
     stage: &str,
     dest: &str,
+    item: &TransferItem,
+    overwrite: bool,
+    index: usize,
+) -> String {
+    staged_publish_line_at(stage, dest, dest, item, overwrite, index)
+}
+
+fn staged_publish_line_at(
+    stage: &str,
+    dest: &str,
+    physical_dest: &str,
     item: &TransferItem,
     overwrite: bool,
     index: usize,
@@ -4106,13 +4129,14 @@ fn staged_publish_line(
     let target_path = join_path(dest, &item.target_name);
     let previous_path = join_path(&join_path(stage, "previous"), &index.to_string());
     let merged_path = join_path(&join_path(stage, "merged"), &index.to_string());
+    let mount_path = mountinfo_escape(&join_path(physical_dest, &item.target_name));
     let assigns = format!(
-        "s={}\nt={}\np={}\nm={}\ng={}\n",
+        "s={}\nt={}\np={}\nm={}\nq={}\n",
         shell_quote(&source_path),
         shell_quote(&target_path),
         shell_quote(&previous_path),
         shell_quote(&merged_path),
-        shell_quote(stage)
+        shell_quote(&mount_path)
     );
     let no_clobber = "mv -nT \"$s\" \"$t\" && { [ ! -e \"$s\" ] && [ ! -L \"$s\" ]; } || { echo 'Target already exists or publication failed' >&2; exit 1; }";
     if !overwrite {
@@ -4123,10 +4147,14 @@ fn staged_publish_line(
 if [ ! -e "$t" ] && [ ! -L "$t" ]; then
     {no_clobber}
 else
-    statdev() {{ stat -c %d -- "$1" 2>/dev/null || gnu-stat -c %d -- "$1" 2>/dev/null || /usr/libexec/stat-coreutils -c %d -- "$1" 2>/dev/null || busybox stat -c %d -- "$1" 2>/dev/null; }}
-    target_dev=$(statdev "$t") || exit 1
-    stage_dev=$(statdev "$g") || exit 1
-    [ "$target_dev" = "$stage_dev" ] || {{ echo 'Cannot overwrite a mount point on another filesystem' >&2; exit 1; }}
+    [ -r /proc/self/mountinfo ] || {{ echo 'Cannot safely inspect the filesystem mount layout' >&2; exit 1; }}
+    mounted=0
+    while IFS=' ' read -r mount_id parent_id device_id mount_root mount_point rest; do
+        case "$mount_point" in
+            "$q"|"$q"/*) mounted=1; break ;;
+        esac
+    done < /proc/self/mountinfo
+    [ "$mounted" -eq 0 ] || {{ echo 'Transfer would move or replace a filesystem mount; source and destination were retained' >&2; exit 1; }}
     if {{ [ ! -d "$t" ] || [ -L "$t" ]; }} && {{ [ ! -d "$s" ] || [ -L "$s" ]; }}; then
         mv -nT "$t" "$p" || exit 1
         [ ! -e "$t" ] && [ ! -L "$t" ] || {{ echo 'Target changed during publication' >&2; exit 1; }}
@@ -4300,10 +4328,24 @@ fn staged_transfer_controlled(
         }
     }
     write_progress(task_dir, copied, total, "publishing");
+    let physical_target_dir = if overwrite {
+        resolved_side_directory(target).map_err(|error| transfer_error(error, Some(&stage)))?
+    } else {
+        target.dir().to_string()
+    };
     let lines: Vec<String> = items
         .iter()
         .enumerate()
-        .map(|(index, item)| staged_publish_line(&stage, target.dir(), item, overwrite, index))
+        .map(|(index, item)| {
+            staged_publish_line_at(
+                &stage,
+                target.dir(),
+                &physical_target_dir,
+                item,
+                overwrite,
+                index,
+            )
+        })
         .collect();
     if lines
         .iter()
@@ -5627,6 +5669,14 @@ mod transfer_safety_tests {
     }
 
     #[test]
+    fn mountinfo_escape_encodes_special_path_bytes() {
+        assert_eq!(
+            mountinfo_escape("/tmp/has space\\name\tand\nline"),
+            "/tmp/has\\040space\\134name\\011and\\012line"
+        );
+    }
+
+    #[test]
     fn mountinfo_parsing_checks_nested_and_same_device_bind_mounts() {
         let raw = b"1 0 0:1 / / rw - rootfs rootfs rw\n2 1 0:1 / /tmp/has\\040space rw - ext4 /dev/x rw\n3 1 0:1 / /tmp/bind\\134name rw - ext4 /dev/x rw\n";
         let mounts = parse_mountpoints(raw).unwrap();
@@ -5708,6 +5758,87 @@ mod transfer_safety_tests {
         side.run_mutating_once(&command, Some(5)).unwrap();
         assert_eq!(std::fs::read(dst.join("file")).unwrap(), b"new");
         assert!(!incoming.join("file").exists());
+        assert!(!previous.join("0").exists());
+    }
+
+    #[test]
+    fn file_overwrite_allows_overlay_device_number_difference() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = Fixture::new();
+        let stage = f.dir("stage");
+        let incoming = f.dir("stage/incoming");
+        f.dir("stage/previous");
+        f.dir("stage/merged");
+        let dst = f.dir("dest");
+        let bin = f.dir("bin");
+        std::fs::write(incoming.join("file"), b"new").unwrap();
+        std::fs::write(dst.join("file"), b"old").unwrap();
+        let fake_stat = bin.join("stat");
+        std::fs::write(
+            &fake_stat,
+            b"#!/bin/sh\nfor arg do last=$arg; done\ncase \"$last\" in */dest/file) printf '22\\n';; *) printf '11\\n';; esac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_stat, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let entry = item(&incoming.join("file"), "file", "file");
+        let command = format!(
+            "PATH={}:$PATH; export PATH; set -e\n{}",
+            shell_quote(bin.to_str().unwrap()),
+            staged_publish_line(
+                stage.to_str().unwrap(),
+                dst.to_str().unwrap(),
+                &entry,
+                true,
+                0
+            )
+        );
+        let side = Side::Local {
+            dir: dst.to_str().unwrap(),
+        };
+        side.run_mutating_once(&command, Some(5)).unwrap();
+        assert_eq!(std::fs::read(dst.join("file")).unwrap(), b"new");
+    }
+
+    #[test]
+    fn file_overwrite_replaces_symlink_without_touching_its_referent() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = Fixture::new();
+        let stage = f.dir("stage");
+        let incoming = f.dir("stage/incoming");
+        let previous = f.dir("stage/previous");
+        f.dir("stage/merged");
+        let dst = f.dir("dest");
+        let referent = f.dir("referent");
+        let bin = f.dir("bin");
+        std::fs::write(incoming.join("file"), b"new").unwrap();
+        std::fs::write(referent.join("file"), b"keep").unwrap();
+        symlink(referent.join("file"), dst.join("file")).unwrap();
+        let fake_stat = bin.join("stat");
+        std::fs::write(
+            &fake_stat,
+            b"#!/bin/sh\nfor arg do last=$arg; done\ncase \"$last\" in */dest/file) printf '22\\n';; *) printf '11\\n';; esac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_stat, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let entry = item(&incoming.join("file"), "file", "file");
+        let command = format!(
+            "PATH={}:$PATH; export PATH; set -e\n{}",
+            shell_quote(bin.to_str().unwrap()),
+            staged_publish_line(
+                stage.to_str().unwrap(),
+                dst.to_str().unwrap(),
+                &entry,
+                true,
+                0
+            )
+        );
+        let side = Side::Local {
+            dir: dst.to_str().unwrap(),
+        };
+        side.run_mutating_once(&command, Some(5)).unwrap();
+        assert_eq!(std::fs::read(dst.join("file")).unwrap(), b"new");
+        assert!(!dst.join("file").is_symlink());
+        assert_eq!(std::fs::read(referent.join("file")).unwrap(), b"keep");
         assert!(!previous.join("0").exists());
     }
 

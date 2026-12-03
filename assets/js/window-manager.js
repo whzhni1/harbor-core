@@ -90,6 +90,11 @@
             return window.matchMedia('(max-width: 760px), (pointer: coarse)').matches;
         };
 
+        DesktopWindowManager.prototype.fine_pointer = function() {
+            return window.matchMedia &&
+                window.matchMedia('(hover: hover) and (pointer: fine)').matches;
+        };
+
         DesktopWindowManager.prototype.schedule_taskbar_hide = function(delay) {
             var manager = this;
             if (this.taskbar_hide_timer) {
@@ -263,15 +268,34 @@
         };
 
         DesktopWindowManager.prototype.work_area = function() {
-            return { top: 0, width: Math.max(1, window.innerWidth), height: Math.max(1, window.innerHeight), bottom: Math.max(1, window.innerHeight) };
+            var vv = window.visualViewport;
+            if (vv) {
+                return {
+                    left: vv.offsetLeft,
+                    top: vv.offsetTop,
+                    width: Math.max(1, vv.width),
+                    height: Math.max(1, vv.height),
+                    bottom: vv.offsetTop + Math.max(1, vv.height)
+                };
+            }
+            return {
+                left: 0,
+                top: 0,
+                width: Math.max(1, window.innerWidth),
+                height: Math.max(1, window.innerHeight),
+                bottom: Math.max(1, window.innerHeight)
+            };
         };
 
         DesktopWindowManager.prototype.maximized_rect = function() {
             var area = this.work_area();
             var margin = this.is_compact() ? 4 : 8;
+            var left = (area.left || 0) + margin;
             return {
-                left: margin, top: area.top + margin,
-                width: area.width - margin * 2, height: Math.max(1, area.height - margin * 2)
+                left: left,
+                top: area.top + margin,
+                width: area.width - margin * 2,
+                height: Math.max(1, area.height - margin * 2)
             };
         };
 
@@ -309,26 +333,27 @@
             var compact = this.is_compact();
             var margin = compact ? 4 : 8;
             var area = this.work_area();
+            var origin_left = area.left || 0;
             var max_width = Math.max(180, area.width - margin * 2);
             var max_height = Math.max(1, area.height - margin * 2);
             var min_width = this.min_width(record, max_width);
             var min_height = this.min_height(record, max_height);
             var width = clamp(Number(rect.width || min_width), min_width, max_width);
             var height = clamp(Number(rect.height || min_height), min_height, max_height);
-            var min_left = margin;
-            var max_left = Math.max(min_left, area.width - width - margin);
+            var min_left = origin_left + margin;
+            var max_left = Math.max(min_left, origin_left + area.width - width - margin);
             var min_top = area.top + margin;
             var max_top = Math.max(min_top, area.bottom - height - margin);
             if (!record.maximized && !record.modal && !record.options.keepInViewport) {
                 var visible_width = Math.min(width, Math.max(width / 2, 160));
                 var titlebar = record.element.querySelector('.fm-window-titlebar, .fm-dialog-header');
                 var title_height = Math.min(height, titlebar && titlebar.offsetHeight || 42);
-                min_left = margin + visible_width - width;
-                max_left = Math.max(min_left, area.width - margin - visible_width);
+                min_left = origin_left + margin + visible_width - width;
+                max_left = Math.max(min_left, origin_left + area.width - margin - visible_width);
                 max_top = Math.max(min_top, this.taskbar_top(area) - title_height - margin);
             }
             return {
-                left: clamp(isFinite(Number(rect.left)) ? Number(rect.left) : margin, min_left, max_left),
+                left: clamp(isFinite(Number(rect.left)) ? Number(rect.left) : min_left, min_left, max_left),
                 top: clamp(isFinite(Number(rect.top)) ? Number(rect.top) : min_top, min_top, max_top),
                 width: width,
                 height: height
@@ -477,6 +502,61 @@
             }
         };
 
+        DesktopWindowManager.prototype.reset_chrome = function(record) {
+            if (!record) {
+                return;
+            }
+            if (record.chrome_timer) {
+                clearTimeout(record.chrome_timer);
+                record.chrome_timer = null;
+            }
+            if (record.element) {
+                record.element.classList.remove('is-chrome-hidden');
+            }
+        };
+
+        DesktopWindowManager.prototype.show_chrome = function(record) {
+            if (!record || record.closed || !record.maximized) {
+                return;
+            }
+            record.element.classList.remove('is-chrome-hidden');
+            if (record.chrome_timer) {
+                clearTimeout(record.chrome_timer);
+                record.chrome_timer = null;
+            }
+        };
+
+        DesktopWindowManager.prototype.schedule_chrome_hide = function(record) {
+            if (!record || record.closed || !record.maximized) {
+                return;
+            }
+            if (record.chrome_timer) {
+                clearTimeout(record.chrome_timer);
+            }
+            var manager = this;
+            record.chrome_timer = setTimeout(function() {
+                record.chrome_timer = null;
+                manager.hide_chrome(record);
+            }, 3000);
+        };
+
+        DesktopWindowManager.prototype.reveal_chrome = function(record) {
+            this.show_chrome(record);
+            this.schedule_chrome_hide(record);
+        };
+
+        DesktopWindowManager.prototype.hide_chrome = function(record) {
+            if (!record || record.closed || !record.maximized) {
+                return;
+            }
+            var header = record.element.querySelector('.fm-window-titlebar, .fm-dialog-header');
+            if (this.fine_pointer() && header && header.matches && header.matches(':hover')) {
+                this.show_chrome(record);
+                return;
+            }
+            record.element.classList.add('is-chrome-hidden');
+        };
+
         DesktopWindowManager.prototype.set_maximize_button = function(record) {
             if (!record.maximize_button) {
                 return;
@@ -504,6 +584,7 @@
             record.element.classList.add('fm-window-maximized');
             this.set_maximize_button(record);
             this.focus(record);
+            this.reveal_chrome(record);
         };
 
         DesktopWindowManager.prototype.restore_size = function(record) {
@@ -512,6 +593,7 @@
             }
             record.maximized = false;
             record.element.classList.remove('fm-window-maximized');
+            this.reset_chrome(record);
             this.apply_rect(record, record.restore_rect || this.initial_rect(record));
             this.set_maximize_button(record);
             if (!record.minimized) {
@@ -573,6 +655,7 @@
                 if (record.on_close) {
                     record.on_close(record);
                 }
+                manager.reset_chrome(record);
                 manager.stop_record_interaction(record);
                 record.closed = true;
                 record.minimized = false;
@@ -773,6 +856,11 @@
                 }
                 manager.begin_interaction(record, event, 'resize', edge);
             }
+            ['contextmenu', 'selectstart', 'dragstart'].forEach(function(type) {
+                handle.addEventListener(type, function(event) {
+                    event.preventDefault();
+                });
+            });
             if (this.supports_pointer) {
                 handle.addEventListener('pointerdown', start);
             } else {
@@ -828,6 +916,16 @@
             }
             document.body.classList.add(kind === 'drag' ? 'fm-window-dragging' : 'fm-window-resizing');
 
+            function prevent_browser_selection(input) {
+                if (input.cancelable) {
+                    input.preventDefault();
+                }
+            }
+            var blocked_browser_events = ['contextmenu', 'selectstart', 'dragstart'];
+            blocked_browser_events.forEach(function(type) {
+                document.addEventListener(type, prevent_browser_selection, true);
+            });
+
             var move_event = this.supports_pointer ? 'pointermove' : (event.type.indexOf('touch') === 0 ? 'touchmove' : 'mousemove');
             var end_event = this.supports_pointer ? 'pointerup' : (event.type.indexOf('touch') === 0 ? 'touchend' : 'mouseup');
             var cancel_event = this.supports_pointer ? 'pointercancel' : (event.type.indexOf('touch') === 0 ? 'touchcancel' : null);
@@ -850,6 +948,9 @@
                 if (cancel_event) {
                     document.removeEventListener(cancel_event, stop, false);
                 }
+                blocked_browser_events.forEach(function(type) {
+                    document.removeEventListener(type, prevent_browser_selection, true);
+                });
                 document.body.classList.remove('fm-window-dragging', 'fm-window-resizing');
                 if (manager.supports_pointer && interaction_target && interaction_target.releasePointerCapture &&
                         event.pointerId !== undefined) {
@@ -969,12 +1070,44 @@
             element.setAttribute('data-window-id', record.id);
             element.setAttribute('aria-modal', 'false');
             element.classList.add('fm-window-managed');
+            var no_text_action = '.fm-window-doc-footer, .fm-paged-editor-status, .fm-window-media-meta, .fm-window-video-hint';
+            ['contextmenu', 'selectstart', 'dragstart'].forEach(function(type) {
+                element.addEventListener(type, function(event) {
+                    var target = event.target;
+                    if (target && target.closest && target.closest(no_text_action)) {
+                        event.preventDefault();
+                    }
+                }, true);
+            });
             element.addEventListener(this.supports_pointer ? 'pointerdown' : 'mousedown', function() {
                 manager.focus(record);
+                manager.reveal_chrome(record);
             });
             if (!this.supports_pointer) {
-                element.addEventListener('touchstart', function() { manager.focus(record); }, { passive: true });
+                element.addEventListener('touchstart', function() {
+                    manager.focus(record);
+                    manager.reveal_chrome(record);
+                }, { passive: true });
             }
+            element.addEventListener('wheel', function() { manager.reveal_chrome(record); }, { passive: true });
+            element.addEventListener('scroll', function() { manager.reveal_chrome(record); }, true);
+            element.addEventListener('keydown', function() { manager.reveal_chrome(record); });
+            element.addEventListener('pointermove', function(event) {
+                if (!record.maximized || record.closed || !manager.fine_pointer()) {
+                    return;
+                }
+                var rect = element.getBoundingClientRect();
+                if (event.clientY - rect.top <= 48) {
+                    manager.show_chrome(record);
+                } else if (!element.classList.contains('is-chrome-hidden') && !record.chrome_timer) {
+                    manager.schedule_chrome_hide(record);
+                }
+            });
+            element.addEventListener('pointerleave', function() {
+                if (record.maximized) {
+                    manager.schedule_chrome_hide(record);
+                }
+            });
             this.setup_resize_handles(record);
             this.records.push(record);
             return record;
@@ -1161,6 +1294,10 @@
             this.refresh_layout = refresh;
             window.addEventListener('resize', refresh);
             window.addEventListener('orientationchange', function() { window.setTimeout(refresh, 80); });
+            if (window.visualViewport) {
+                window.visualViewport.addEventListener('resize', refresh, { passive: true });
+                window.visualViewport.addEventListener('scroll', refresh, { passive: true });
+            }
         };
 
         return new DesktopWindowManager();

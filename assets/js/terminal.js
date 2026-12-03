@@ -18,6 +18,7 @@
     }
     var deviceId = query.get('device') || '';
     var startPath = query.get('path') || '';
+    var prefillFilePath = query.get('file') || '';
 
     var container = document.getElementById('term_container');
     var menu = document.getElementById('term_menu');
@@ -38,6 +39,8 @@
 
     var ws = null;
     var pendingInput = '';
+    var startupReady = !prefillFilePath;
+    var authPromptAllowed = false;
     var manualClose = false;
     var exitShown = false;
     var retryCount = 0;
@@ -80,9 +83,20 @@
         }
     }
 
+    function flushPendingInput(socket) {
+        if (!pendingInput || !socket || socket.readyState !== WebSocket.OPEN) return;
+        var queued = pendingInput;
+        pendingInput = '';
+        socket.send(encoder.encode(queued));
+        if (!startupReady && authPromptAllowed && /[\r\n]/.test(queued)) authPromptAllowed = false;
+    }
+
     function sendInput(data) {
-        if (ws && ws.readyState === WebSocket.OPEN) {
+        if (ws && ws.readyState === WebSocket.OPEN && (startupReady || authPromptAllowed)) {
             ws.send(typeof data === 'string' ? encoder.encode(data) : data);
+            if (!startupReady && authPromptAllowed && typeof data === 'string' && /[\r\n]/.test(data)) {
+                authPromptAllowed = false;
+            }
         } else if (typeof data === 'string') {
             if (pendingInput.length > 512) pendingInput = pendingInput.slice(-512);
             pendingInput += data;
@@ -93,6 +107,7 @@
         var parts = ['session=' + encodeURIComponent(sessionId), 'cols=' + term.cols, 'rows=' + term.rows];
         if (deviceId) parts.push('device=' + encodeURIComponent(deviceId));
         if (startPath) parts.push('path=' + encodeURIComponent(startPath));
+        if (prefillFilePath) parts.push('file=' + encodeURIComponent(prefillFilePath));
         var proto = window.location.protocol === 'https:' ? 'wss://' : 'ws://';
         return proto + window.location.host + '/api/v1/terminal/ws?' + parts.join('&');
     }
@@ -120,6 +135,10 @@
 
     function connect() {
         if (manualClose) return;
+        if (prefillFilePath) {
+            startupReady = false;
+            authPromptAllowed = false;
+        }
         var socket = new WebSocket(wsUrl());
         socket.binaryType = 'arraybuffer';
         ws = socket;
@@ -128,12 +147,10 @@
             retryCount = 0;
             lastRx = Date.now();
             sendControl({ type: 'resize', cols: term.cols, rows: term.rows });
-            if (pendingInput) {
-                var queued = pendingInput;
-                pendingInput = '';
-                socket.send(encoder.encode(queued));
+            if (startupReady || authPromptAllowed) {
+                flushPendingInput(socket);
+                if (window.matchMedia && window.matchMedia('(pointer: fine)').matches) focusTerminal();
             }
-            if (window.matchMedia && window.matchMedia('(pointer: fine)').matches) focusTerminal();
             if (!exitShown) hideBanner();
         };
         socket.onmessage = function (event) {
@@ -142,6 +159,17 @@
             if (typeof event.data === 'string') {
                 var payload = null;
                 try { payload = JSON.parse(event.data); } catch (e) { }
+                if (payload && payload.type === 'auth' && prefillFilePath && !startupReady) {
+                    authPromptAllowed = true;
+                    flushPendingInput(socket);
+                    if (window.matchMedia && window.matchMedia('(pointer: fine)').matches) focusTerminal();
+                }
+                if (payload && payload.type === 'ready' && prefillFilePath) {
+                    startupReady = true;
+                    authPromptAllowed = false;
+                    flushPendingInput(socket);
+                    if (window.matchMedia && window.matchMedia('(pointer: fine)').matches) focusTerminal();
+                }
                 if (payload && payload.type === 'exit') {
                     exitShown = true;
                     showBanner('Session ended', true);

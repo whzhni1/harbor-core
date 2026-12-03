@@ -59,11 +59,16 @@ fn unix_pipe() -> Result<(File, File), String> {
 
 #[cfg(test)]
 pub fn open_pty(target: &Target, cols: u16, rows: u16) -> Result<PtySession, String> {
-    runtime::block_on(open_pty_async(target, cols, rows, false))
+    runtime::block_on(open_pty_async(target, cols, rows, false, None)).map(|(pty, _)| pty)
 }
 
-pub fn open_pty_login(target: &Target, cols: u16, rows: u16) -> Result<PtySession, String> {
-    runtime::block_on(open_pty_async(target, cols, rows, true))
+pub fn open_pty_login(
+    target: &Target,
+    cols: u16,
+    rows: u16,
+    cwd: Option<&str>,
+) -> Result<(PtySession, bool), String> {
+    runtime::block_on(open_pty_async(target, cols, rows, true, cwd))
 }
 
 async fn request_session_pty(
@@ -102,12 +107,31 @@ async fn request_session_pty(
     wait_channel_success(channel, "PTY").await
 }
 
+fn login_shell_command(cwd: Option<&str>) -> Option<String> {
+    let path = cwd.filter(|value| !value.is_empty())?;
+    Some(format!(
+        "cd -- {} 2>/dev/null; exec ${{SHELL:-/bin/sh}} -l",
+        crate::paths::posix_single_quote(path)
+    ))
+}
+
+async fn restart_session_pty(
+    lease: &pool::ChannelGuard,
+    cols: u16,
+    rows: u16,
+) -> Result<Channel<Msg>, String> {
+    let mut channel = lease.open_session().await?;
+    request_session_pty(&mut channel, cols, rows).await?;
+    Ok(channel)
+}
+
 async fn open_pty_async(
     target: &Target,
     cols: u16,
     rows: u16,
     login: bool,
-) -> Result<PtySession, String> {
+    cwd: Option<&str>,
+) -> Result<(PtySession, bool), String> {
     let lease = pool::lease_terminal(target).await?;
     let mut channel = lease.open_session().await?;
     request_session_pty(&mut channel, cols, rows).await?;
@@ -116,17 +140,25 @@ async fn open_pty_async(
         started_login = channel.exec(true, "/bin/login").await.is_ok()
             && wait_channel_success(&mut channel, "login").await.is_ok();
         if !started_login {
-            drop(channel);
-            channel = lease.open_session().await?;
-            request_session_pty(&mut channel, cols, rows).await?;
+            channel = restart_session_pty(&lease, cols, rows).await?;
         }
     }
+    let mut started_cwd_shell = false;
     if !started_login {
-        channel
-            .request_shell(true)
-            .await
-            .map_err(|error| error.to_string())?;
-        wait_channel_success(&mut channel, "shell").await?;
+        if let Some(command) = login_shell_command(cwd) {
+            started_cwd_shell = channel.exec(true, command.as_str()).await.is_ok()
+                && wait_channel_success(&mut channel, "shell").await.is_ok();
+            if !started_cwd_shell {
+                channel = restart_session_pty(&lease, cols, rows).await?;
+            }
+        }
+        if !started_cwd_shell {
+            channel
+                .request_shell(true)
+                .await
+                .map_err(|error| error.to_string())?;
+            wait_channel_success(&mut channel, "shell").await?;
+        }
     }
     let (out_r, out_w) = unix_pipe()?;
     let (in_r, in_w) = unix_pipe()?;
@@ -137,13 +169,17 @@ async fn open_pty_async(
         runtime::block_on(pump_pty(channel, in_r, out_w, &mut resize_rx, closing_task));
     })
     .map_err(|_| "Cannot start SSH terminal".to_string())?;
-    Ok(PtySession {
-        input: in_w,
-        output: out_r,
-        resize: resize_tx,
-        closing,
-        _lease: lease,
-    })
+    let needs_inject = cwd.filter(|value| !value.is_empty()).is_some() && !started_cwd_shell;
+    Ok((
+        PtySession {
+            input: in_w,
+            output: out_r,
+            resize: resize_tx,
+            closing,
+            _lease: lease,
+        },
+        needs_inject,
+    ))
 }
 
 async fn pump_pty(

@@ -420,6 +420,7 @@ window.HarborFile.tr = function (msgid) {
         <button class="fm-dialog-close" type="button" aria-label="Close">&times;</button>
     </div>
     <div class="fm-about-body">
+        <div id="fm_about_main">
         <div class="fm-about-brand">
             <div class="fm-about-icon" aria-hidden="true">
                 <span class="fm-tool-image" style="--fm-icon:url('__HARBOR_ICON_URI_about__')"></span>
@@ -458,14 +459,38 @@ window.HarborFile.tr = function (msgid) {
                 <div class="fm-about-label">Author</div>
                 <div class="fm-about-value">whzhni1</div>
                 <div class="fm-about-label">License</div>
-                <div class="fm-about-value">MIT License</div>
+                <div class="fm-about-value"><a class="fm-about-license" href="/assets/LICENSE">MIT License</a></div>
                 <div class="fm-about-label">LuCI project</div>
                 <div class="fm-about-value"><a href="https://github.com/whzhni1/luci-app-harbor-file-pro" target="_blank" rel="noopener">github.com/whzhni1/luci-app-harbor-file-pro</a></div>
                 <div class="fm-about-label">Core project</div>
                 <div class="fm-about-value"><a href="https://github.com/whzhni1/harbor-core" target="_blank" rel="noopener">github.com/whzhni1/harbor-core</a></div>
             </div>
         </div>
+        <div class="fm-about-card">
+            <div class="fm-about-card-head">
+                <span class="fm-about-card-name">Open source licenses</span>
+            </div>
+            <div class="fm-about-list">
+                <div class="fm-about-label">Harbor File</div>
+                <div class="fm-about-value"><a class="fm-about-license" href="/assets/LICENSE.luci-app-harbor-file">MIT License</a> · <a href="https://github.com/destan19/luci-app-harbor-file" target="_blank" rel="noopener">destan19/luci-app-harbor-file</a></div>
+                <div class="fm-about-label">Prism</div>
+                <div class="fm-about-value"><a class="fm-about-license" href="/assets/prism/builtin/LICENSE">MIT License</a> · <a href="https://prismjs.com/" target="_blank" rel="noopener">prismjs.com</a></div>
+                <div class="fm-about-label">PDF.js</div>
+                <div class="fm-about-value"><a class="fm-about-license" href="/assets/vendor/pdfjs/LICENSE">Apache License 2.0</a> · <a href="https://github.com/mozilla/pdf.js" target="_blank" rel="noopener">mozilla/pdf.js</a></div>
+                <div class="fm-about-label">xterm.js</div>
+                <div class="fm-about-value"><a class="fm-about-license" href="/assets/vendor/xterm/LICENSE">MIT License</a> · <a href="https://github.com/xtermjs/xterm.js" target="_blank" rel="noopener">xtermjs/xterm.js</a></div>
+                <div class="fm-about-label">QR Code</div>
+                <div class="fm-about-value"><a class="fm-about-license" href="/assets/vendor/LICENSE">MIT License</a> · <a href="https://github.com/kazuhikoarase/qrcode-generator" target="_blank" rel="noopener">kazuhikoarase/qrcode-generator</a></div>
+            </div>
+        </div>
         <div class="fm-about-copyright">Copyright &copy; 2026 whzhni1. Harbor File Pro All rights reserved.</div>
+        </div>
+        <div id="fm_about_license_pane" class="fm-about-license-pane" hidden>
+            <div class="fm-about-license-toolbar">
+                <button id="fm_about_license_back" class="fm-dialog-action" type="button">Back</button>
+            </div>
+            <pre id="fm_about_license_text" class="fm-about-license-text"></pre>
+        </div>
     </div>
 </section>
 
@@ -521,7 +546,7 @@ window.HarborFile.tr = function (msgid) {
                                 <div class="fm-settings-desc">Common folders are created under this directory and shown in Quick access.</div>
                             </div>
                             <div class="fm-settings-control-wrap">
-                                <input id="fm_settings_home_dir" class="fm-settings-control fm-settings-path-control" type="text" placeholder="/tmp/root">
+                                <input id="fm_settings_home_dir" class="fm-settings-control fm-settings-path-control" type="text" placeholder="/root/harbor">
                             </div>
                         </div>
                         <div class="fm-settings-row">
@@ -556,7 +581,6 @@ window.HarborFile.tr = function (msgid) {
                         </div>
                     </div>
                     <div class="fm-settings-page-actions">
-                        <button id="fm_settings_basic_cancel" class="fm-dialog-action" type="button">Cancel</button>
                         <button id="fm_settings_basic_save" class="fm-dialog-action primary" type="button">Save</button>
                     </div>
                 </div>
@@ -661,7 +685,6 @@ window.HarborFile.tr = function (msgid) {
                         </div>
                     </div>
                     <div class="fm-settings-page-actions">
-                        <button id="fm_settings_theme_cancel" class="fm-dialog-action" type="button">Cancel</button>
                         <button id="fm_settings_theme_save" class="fm-dialog-action primary" type="button">Save</button>
                     </div>
                 </div>
@@ -761,7 +784,6 @@ window.HarborFile.tr = function (msgid) {
                         </div>
                     </div>
                     <div class="fm-settings-page-actions">
-                        <button id="fm_settings_security_cancel" class="fm-dialog-action" type="button">Cancel</button>
                         <button id="fm_settings_security_save" class="fm-dialog-action primary" type="button">Save</button>
                     </div>
                 </div>
@@ -809,7 +831,6 @@ window.HarborFile.tr = function (msgid) {
                         </div>
                     </div>
                     <div class="fm-settings-page-actions">
-                        <button id="fm_settings_editor_cancel" class="fm-dialog-action" type="button">Cancel</button>
                         <button id="fm_settings_editor_save" class="fm-dialog-action primary" type="button">Save</button>
                     </div>
                 </div>
@@ -858,10 +879,19 @@ window.HarborFile.tr = function (msgid) {
                                 <span class="fm-settings-switch-slider"></span>
                             </label>
                         </div>
+                        <div class="fm-settings-row">
+                            <div class="fm-settings-copy">
+                                <label class="fm-settings-label" for="fm_settings_terminal_open_cwd">Open in current directory</label>
+                                <div class="fm-settings-desc">After the shell starts, change to the folder you were browsing.</div>
+                            </div>
+                            <label class="fm-settings-switch" for="fm_settings_terminal_open_cwd">
+                                <input id="fm_settings_terminal_open_cwd" type="checkbox">
+                                <span class="fm-settings-switch-slider"></span>
+                            </label>
+                        </div>
 
                     </div>
                     <div class="fm-settings-page-actions">
-                        <button id="fm_settings_terminal_cancel" class="fm-dialog-action" type="button">Cancel</button>
                         <button id="fm_settings_terminal_save" class="fm-dialog-action primary" type="button">Save</button>
                     </div>
                 </div>
@@ -1216,10 +1246,48 @@ window.HarborFile.tr = function (msgid) {
         HF.hide_context_menus();
         var mirror_select = document.getElementById('fm_update_mirror');
         mirror_select.value = HF.state.preferences.update_mirror || 'auto';
+        var about_main = document.getElementById('fm_about_main');
+        var about_license = document.getElementById('fm_about_license_pane');
+        if (about_main) about_main.hidden = false;
+        if (about_license) about_license.hidden = true;
         HF.open_modal('fm_about_dialog');
         HF.check_update();
         HF.resume_update_task();
     });
+    (function() {
+        var main = document.getElementById('fm_about_main');
+        var pane = document.getElementById('fm_about_license_pane');
+        var text = document.getElementById('fm_about_license_text');
+        var back = document.getElementById('fm_about_license_back');
+        var dialog = document.getElementById('fm_about_dialog');
+        function hide_license() {
+            if (pane) pane.hidden = true;
+            if (main) main.hidden = false;
+            if (text) text.textContent = '';
+        }
+        if (back) back.addEventListener('click', hide_license);
+        if (!dialog) return;
+        dialog.addEventListener('click', function(event) {
+            var link = event.target.closest ? event.target.closest('a.fm-about-license') : null;
+            if (!link) return;
+            event.preventDefault();
+            var href = link.getAttribute('href');
+            if (!href || !text) return;
+            fetch(href, { credentials: 'same-origin' }).then(function(res) {
+                if (!res.ok) throw new Error();
+                return res.text();
+            }).then(function(body) {
+                text.textContent = body;
+                if (main) main.hidden = true;
+                if (pane) {
+                    pane.hidden = false;
+                    pane.scrollTop = 0;
+                }
+            }).catch(function() {
+                window.open(href, '_blank', 'noopener');
+            });
+        });
+    })();
     var openwith_types = { fm_openwith_text: 'text', fm_openwith_image: 'image', fm_openwith_video: 'video', fm_openwith_pdf: 'pdf', fm_openwith_hex: 'hex' };
     Object.keys(openwith_types).forEach(function(openwith_id) {
         document.getElementById(openwith_id).addEventListener('click', function() {
@@ -1285,7 +1353,6 @@ window.HarborFile.tr = function (msgid) {
     });
     document.getElementById('fm_name_cancel').addEventListener('click', HF.close_modal);
     document.getElementById('fm_delete_cancel').addEventListener('click', HF.close_modal);
-    document.getElementById('fm_settings_basic_cancel').addEventListener('click', HF.close_modal);
     document.getElementById('fm_package_confirm_cancel').addEventListener('click', HF.close_modal);
     document.getElementById('fm_package_install_start').addEventListener('click', function() { if (HF.state.install_job) HF.state.install_job.start(); });
     document.getElementById('fm_thumbnail_install_tool').addEventListener('click', HF.start_thumbnail_tool_install);
@@ -1322,9 +1389,7 @@ window.HarborFile.tr = function (msgid) {
     if (HF.bind_security_settings) HF.bind_security_settings();
     if (HF.bind_root_policy_settings) HF.bind_root_policy_settings();
     document.getElementById('fm_settings_editor_save').addEventListener('click', HF.save_editor_settings_dialog);
-    document.getElementById('fm_settings_editor_cancel').addEventListener('click', HF.close_modal);
     document.getElementById('fm_settings_terminal_save').addEventListener('click', HF.save_terminal_settings_dialog);
-    document.getElementById('fm_settings_terminal_cancel').addEventListener('click', HF.close_modal);
     document.getElementById('fm_settings_basic_save').addEventListener('click', HF.save_basic_settings_dialog);
     var settings_tabs = document.querySelectorAll('[data-settings-tab]');
     for (var settings_tab_index = 0; settings_tab_index < settings_tabs.length; settings_tab_index++) {

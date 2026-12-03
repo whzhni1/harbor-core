@@ -8,6 +8,8 @@ use serde_json::{json, Map, Value};
 pub const CONFIG_NAME: &str = "harbor_file_pro";
 pub const CONFIG_SECTION: &str = "main";
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/config/harbor_file_pro";
+pub const DEFAULT_HOME_DIR: &str = "/root/harbor";
+const LEGACY_DEFAULT_HOME_DIR: &str = "/tmp/root";
 
 pub const GLASS_LIMITS: &[(&str, i64)] = &[
     ("glass_light_transparency", 60),
@@ -49,6 +51,7 @@ pub struct Prefs {
     pub terminal_idle: i64,
     pub terminal_ring_kb: i64,
     pub terminal_replay: i64,
+    pub terminal_open_cwd: i64,
 }
 
 impl Default for Prefs {
@@ -58,7 +61,7 @@ impl Default for Prefs {
             theme: "auto".to_string(),
             full_width: 1,
             show_hidden_files: 0,
-            home_dir: "/tmp/root".to_string(),
+            home_dir: DEFAULT_HOME_DIR.to_string(),
             enable_thumbnails: 1,
             editor_auto_indent: 1,
             editor_auto_wrap: 0,
@@ -84,6 +87,7 @@ impl Default for Prefs {
             terminal_idle: 300,
             terminal_ring_kb: 256,
             terminal_replay: 1,
+            terminal_open_cwd: 1,
             glass: GLASS_LIMITS
                 .iter()
                 .map(|(k, _)| {
@@ -166,9 +170,21 @@ impl Prefs {
             }
             _ => d.update_mirror.clone(),
         };
+        let legacy_home = format!("{LEGACY_DEFAULT_HOME_DIR}/");
+        let has_legacy_quick_items = read_quick_items(uci).is_some_and(|items| {
+            items.iter().any(|item| {
+                item.path == LEGACY_DEFAULT_HOME_DIR || item.path.starts_with(&legacy_home)
+            })
+        });
         let home = normalize_path(g("home_dir").unwrap_or(""))
             .filter(|p| p != "/")
-            .unwrap_or_else(|| d.home_dir.clone());
+            .unwrap_or_else(|| {
+                if has_legacy_quick_items {
+                    LEGACY_DEFAULT_HOME_DIR.to_string()
+                } else {
+                    d.home_dir.clone()
+                }
+            });
         let stored_wallpaper_id = g("wallpaper_id")
             .and_then(sanitize_wallpaper_id)
             .filter(|id| !id.is_empty());
@@ -209,6 +225,7 @@ impl Prefs {
             terminal_idle: setting_int(g("terminal_idle"), d.terminal_idle, 0, 86_400),
             terminal_ring_kb: setting_int(g("terminal_ring_kb"), d.terminal_ring_kb, 16, 4096),
             terminal_replay: number_bool(g("terminal_replay"), d.terminal_replay),
+            terminal_open_cwd: number_bool(g("terminal_open_cwd"), d.terminal_open_cwd),
             last_directory: g("last_directory").unwrap_or("").to_string(),
             update_mirror: mirror,
             open_type_map: g("open_type_map").unwrap_or("").to_string(),
@@ -275,6 +292,7 @@ impl Prefs {
         m.insert("terminal_idle".into(), json!(self.terminal_idle));
         m.insert("terminal_ring_kb".into(), json!(self.terminal_ring_kb));
         m.insert("terminal_replay".into(), json!(self.terminal_replay));
+        m.insert("terminal_open_cwd".into(), json!(self.terminal_open_cwd));
         m.insert("last_directory".into(), json!(self.last_directory));
         m.insert("update_mirror".into(), json!(self.update_mirror));
         m.insert("open_type_map".into(), json!(self.open_type_map));
@@ -788,10 +806,31 @@ mod quick_item_persistence_tests {
         ));
         let path = path.to_str().unwrap();
         assert!(read_quick_items(&load_uci(path)).is_none());
+        assert_eq!(Prefs::from_uci(&load_uci(path)).home_dir, DEFAULT_HOME_DIR);
         let defaults = default_quick_items("/tmp/root");
         assert_eq!(defaults.len(), 5);
         assert_eq!(defaults[0].label, "Documents");
         assert_eq!(defaults[4].path, "/tmp/root/downloads");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn legacy_quick_items_keep_their_saved_home_without_migration() {
+        let path = std::env::temp_dir().join(format!(
+            "harbor-quick-legacy-{}.conf",
+            crate::uci::random_hex(8)
+        ));
+        let path = path.to_str().unwrap();
+        let items = vec![QuickItem {
+            label: "Downloads".into(),
+            path: format!("{LEGACY_DEFAULT_HOME_DIR}/downloads"),
+            icon: "downloads".into(),
+        }];
+        write_quick_items(path, &items).unwrap();
+        assert_eq!(
+            Prefs::from_uci(&load_uci(path)).home_dir,
+            LEGACY_DEFAULT_HOME_DIR
+        );
         let _ = std::fs::remove_file(path);
     }
 }

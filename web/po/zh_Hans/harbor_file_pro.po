@@ -137,6 +137,9 @@ msgstr "自动缩进"
 msgid "Auto wrap"
 msgstr "自动换行"
 
+msgid "Play next automatically"
+msgstr "自动播放下一个"
+
 msgid "Available space is less than 5% of the current partition, operation is not allowed"
 msgstr "当前分区可用空间不足 5%，不允许执行该操作"
 
@@ -196,6 +199,9 @@ msgstr "确认删除"
 
 msgid "Confirm range"
 msgstr "确认范围"
+
+msgid "Contents"
+msgstr "目录"
 
 msgid "Connecting to terminal"
 msgstr "正在连接终端"
@@ -727,6 +733,9 @@ msgstr "请输入以 / 开头的绝对路径"
 
 msgid "Please select an operation"
 msgstr "请选择一项操作"
+
+msgid "Playlist"
+msgstr "播放列表"
 
 msgid "Preparing archive"
 msgstr "正在准备归档"
@@ -2166,3 +2175,12 @@ msgstr "上传的图片会保存在数据目录的 wallpaper 文件夹中。"
 
 msgid "Save → Folder"
 msgstr "保存 → 文件夹"
+
+msgid "Open source licenses"
+msgstr "开源许可证"
+
+msgid "Loading…"
+msgstr "正在加载…"
+
+msgid "Apache License 2.0"
+msgstr "Apache 许可证 2.0"

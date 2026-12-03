@@ -116,6 +116,17 @@ pub async fn api_save_preferences(ctx: &Ctx) -> Response {
             }
             values.push(("terminal_replay".to_string(), raw));
         }
+        if let Some(raw) = ctx.params.get("terminal_open_cwd") {
+            if !bool01(&raw) {
+                return fail_status(
+                    axum::http::StatusCode::BAD_REQUEST,
+                    1,
+                    "Invalid terminal setting",
+                    Value::Null,
+                );
+            }
+            values.push(("terminal_open_cwd".to_string(), raw));
+        }
         if !values.is_empty() && config::save_values(&config_path, &values).is_err() {
             eprintln!("Failed to persist terminal preferences to {config_path}");
         }

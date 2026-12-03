@@ -118,18 +118,8 @@ mod tests {
 
     #[test]
     fn embedded_frontend_icons_are_generated_from_the_driver() {
-        let html = crate::web::ASSETS
-            .iter()
-            .find(|(name, _, _)| *name == "index.html")
-            .unwrap()
-            .1;
-        let html = std::str::from_utf8(html).unwrap();
-        let js = crate::web::ASSETS
-            .iter()
-            .find(|(name, _, _)| *name == "icons-data.js")
-            .unwrap()
-            .1;
-        let js = std::str::from_utf8(js).unwrap();
+        let html = crate::web::asset_utf8("index.html");
+        let js = crate::web::asset_utf8("icons-data.js");
         assert!(!html.contains("__HARBOR_ICON_"));
         for (key, svg) in ICON_ASSETS {
             assert!(

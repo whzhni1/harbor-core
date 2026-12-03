@@ -345,6 +345,8 @@ mod tests {
         assert!(catalog.iter().any(|entry| entry["id"] == "builtin:img1"));
         assert!(catalog.iter().any(|entry| entry["id"] == BUILTIN_ID));
         assert!(svg("login").unwrap().contains("#2b6cb0"));
+        assert!(svg("img1").unwrap().contains("#16327a"));
+        assert!(svg("img2").unwrap().contains("#2056fb"));
         assert!(svg("alpine").is_none());
         assert!(svg("prism").is_none());
         assert!(builtin_item_for_id("builtin:alpine").is_none());

@@ -82,6 +82,19 @@ pub fn normalize_path(path: &str) -> Option<String> {
     }
 }
 
+pub fn posix_single_quote(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('\'');
+    for (index, part) in value.split('\'').enumerate() {
+        if index > 0 {
+            out.push_str("'\\''");
+        }
+        out.push_str(part);
+    }
+    out.push('\'');
+    out
+}
+
 pub fn join_path(base: &str, name: &str) -> String {
     if base == "/" {
         format!("/{name}")
@@ -304,6 +317,18 @@ pub fn quote_header_filename(name: &str) -> String {
 
 pub fn basename_checked(path: &str) -> String {
     path_name(path)
+}
+
+#[cfg(test)]
+mod quote_tests {
+    use super::posix_single_quote;
+
+    #[test]
+    fn posix_single_quote_wraps_and_escapes() {
+        assert_eq!(posix_single_quote(""), "''");
+        assert_eq!(posix_single_quote("/tmp/foo"), "'/tmp/foo'");
+        assert_eq!(posix_single_quote("it's"), "'it'\\''s'");
+    }
 }
 
 #[cfg(test)]

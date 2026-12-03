@@ -62,6 +62,7 @@
         system_blocked_notified: false,
         system_access_scope: '',
         system_access_device: '',
+        system_access_by_device: Object.create(null),
         preferences: {
             view_mode: 1,
             theme: 'auto',
@@ -72,7 +73,7 @@
             full_width: 1,
             system_access_active: 0,
             show_hidden_files: 0,
-            home_dir: '/tmp/root',
+            home_dir: '/root/harbor',
             enable_thumbnails: 0,
             editor_auto_indent: 0,
             editor_auto_wrap: 0,
@@ -87,7 +88,8 @@
             terminal_ping: 30,
             terminal_idle: 300,
             terminal_ring_kb: 256,
-            terminal_replay: 1
+            terminal_replay: 1,
+            terminal_open_cwd: 1
         },
         current: null,
         current_directory_data: null,

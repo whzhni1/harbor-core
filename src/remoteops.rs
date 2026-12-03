@@ -138,7 +138,8 @@ fn configured_root_paths(action: &str, data: &Value) -> Vec<String> {
         | "sha256"
         | "search"
         | "thumbnail_generate_start"
-        | "archive_list" => {
+        | "archive_list"
+        | "package_install_start" => {
             push(&mut paths, data.get("path").and_then(Value::as_str));
         }
         "create_directory" | "create_file" => {
@@ -292,7 +293,14 @@ pub fn rpc(st: &Arc<AppState>, params: &Params) -> RResult<Value> {
             }
         }
         "thumbnail_generate_start" => thumbnail_start(st, &target, params, &data)?,
-        "package_install_start" => install_packages(st, &device, &packages_of(&data)?)?,
+        "package_install_start" => {
+            let path = text_field(&data, "path");
+            if path.starts_with('/') {
+                install_package_file(st, &device, &target, &path)?
+            } else {
+                install_packages(st, &device, &packages_of(&data)?)?
+            }
+        }
         "tool_install_start" => match data.get("tool").and_then(Value::as_str) {
             Some(tool) => install_tool(st, &device, tool)?,
             None => install_packages(st, &device, &packages_of(&data)?)?,
@@ -1568,6 +1576,82 @@ fn drive_archive_child(
     Ok(())
 }
 
+fn package_file_installer(path: &str) -> RResult<(&'static str, &'static [&'static str])> {
+    match crate::paths::file_extension(path).as_str() {
+        "ipk" => Ok(("opkg", &["install"])),
+        "apk" => Ok(("apk", &["add", "--allow-untrusted"])),
+        _ => Err(RemoteError::new("Unsupported package type")),
+    }
+}
+
+fn install_package_file(
+    st: &Arc<AppState>,
+    device: &Device,
+    target: &crate::ssh::Target,
+    path: &str,
+) -> RResult<Value> {
+    crate::remote::ensure_trusted(st, device)?;
+    let path = check_path(path)?;
+    let (installer, args) = package_file_installer(&path)?;
+    let stat = crate::remoteio::remote_stat(target, &path)?;
+    if stat.kind != "file" {
+        return Err(RemoteError::new("Package file not found"));
+    }
+    let quoted = shell_quote(&path);
+    let arg_list = args
+        .iter()
+        .map(|arg| shell_quote(arg))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let script = format!(
+        r#"set -e
+S='sudo -n'
+if [ "$(id -u)" = 0 ]; then S=; elif ! command -v sudo >/dev/null 2>&1 || ! sudo -n true >/dev/null 2>&1; then S=missing; fi
+if [ "$S" = missing ]; then printf '%s\n' 'root access is required' >&2; exit 127; fi
+if ! command -v {installer} >/dev/null 2>&1; then printf '%s\n' '{installer} is not available on this system' >&2; exit 127; fi
+$S {installer} {arg_list} {quoted}
+"#
+    );
+    let name = path_name(&path);
+    let ext = crate::paths::file_extension(&path);
+    let target = target.clone();
+    let log_name = name.clone();
+    let task_id = crate::remote::spawn_task(
+        st,
+        json!({
+            "operation": "package_install",
+            "device": device.id,
+            "device_id": device.id,
+            "path": path.clone(),
+            "package_name": name.clone(),
+            "package_type": ext.clone(),
+            "installer": installer,
+        }),
+        move |dir| {
+            let header = format!("Installing {log_name}...\n");
+            let _ = std::fs::write(dir.join("log"), &header);
+            let result = crate::remote::run_mutating_once_logged(
+                &target,
+                &script,
+                Some(1800),
+                &dir.join("log"),
+            );
+            crate::remote::invalidate_tool_info(&target);
+            result?;
+            let _ = std::fs::write(dir.join("progress"), "1 1 complete");
+            Ok(())
+        },
+    )?;
+    Ok(json!({
+        "task_id": task_id,
+        "done": false,
+        "path": path,
+        "package_name": name,
+        "package_type": ext,
+        "installer": installer,
+    }))
+}
+
 fn packages_of(data: &Value) -> RResult<Vec<String>> {
     let mut names: Vec<String> = Vec::new();
     if let Some(array) = data.get("packages").and_then(|v| v.as_array()) {
@@ -2530,6 +2614,18 @@ mod tests {
         }
         drop(st);
         let _ = std::fs::remove_dir_all(state_dir);
+    }
+
+    #[test]
+    fn package_file_installer_accepts_ipk_and_apk_paths() {
+        let ipk = package_file_installer("/tmp/demo_1.0_all.ipk").unwrap();
+        assert_eq!(ipk.0, "opkg");
+        assert_eq!(ipk.1, &["install"][..]);
+        let apk = package_file_installer("/overlay/foo.apk").unwrap();
+        assert_eq!(apk.0, "apk");
+        assert_eq!(apk.1, &["add", "--allow-untrusted"][..]);
+        assert!(package_file_installer("/tmp/foo.tar.gz").is_err());
+        assert!(packages_of(&json!({ "path": "/tmp/demo_1.0_all.ipk" })).is_err());
     }
 
     #[test]
