@@ -22,6 +22,12 @@ pub async fn api_preferences(ctx: &Ctx) -> Response {
         })
         .unwrap_or_default();
     out.insert("last_directory".into(), json!(last_directory));
+    let totp_required = crate::security::is_enabled(&ctx.st);
+    out.insert("totp_required".into(), json!(totp_required));
+    let log_cfg = crate::logger::current_config(&ctx.st.settings);
+    out.insert("log_level".into(), json!(log_cfg.level));
+    out.insert("log_file".into(), json!(log_cfg.file));
+    out.insert("log_max_kb".into(), json!(log_cfg.max_kb));
     ok(Value::Object(out))
 }
 
@@ -76,8 +82,82 @@ pub async fn api_save_preferences(ctx: &Ctx) -> Response {
             }
         }
         if !values.is_empty() && config::save_values(&config_path, &values).is_err() {
-            eprintln!("Failed to persist editor preferences to {config_path}");
+            crate::log_warn!("Failed to persist editor preferences to {config_path}");
         }
+        return api_preferences(ctx).await;
+    }
+
+    if section == "log" {
+        if let Err(e) = ctx.require_post() {
+            return e.into_response();
+        }
+        let prev = crate::logger::current_config(&ctx.st.settings);
+        let level_raw = ctx
+            .params
+            .get("log_level")
+            .unwrap_or_else(|| prev.level.to_string());
+        let file_raw = match ctx.params.get("log_file") {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    crate::logger::DEFAULT_LOG_FILE.to_string()
+                } else if !trimmed.starts_with('/') {
+                    return fail_status(
+                        axum::http::StatusCode::BAD_REQUEST,
+                        1,
+                        "Invalid path",
+                        Value::Null,
+                    );
+                } else {
+                    trimmed.to_string()
+                }
+            }
+            None => prev.file.clone(),
+        };
+        let max_kb = match ctx.params.get("log_max_kb") {
+            Some(raw) => match ranged_i64(
+                raw.trim(),
+                crate::logger::MIN_LOG_MAX_KB as i64,
+                crate::logger::MAX_LOG_MAX_KB as i64,
+            ) {
+                Some(number) => number as u64,
+                None => {
+                    return fail_status(
+                        axum::http::StatusCode::BAD_REQUEST,
+                        1,
+                        "Invalid log max size",
+                        Value::Null,
+                    );
+                }
+            },
+            None => prev.max_kb,
+        };
+        let applied = match crate::logger::reload(&level_raw, &file_raw, max_kb) {
+            Ok(applied) => applied,
+            Err(error) => {
+                return fail_status(axum::http::StatusCode::BAD_REQUEST, 1, &error, Value::Null);
+            }
+        };
+        let values = vec![
+            ("log_level".to_string(), applied.level.to_string()),
+            ("log_file".to_string(), applied.file.clone()),
+            ("log_max_kb".to_string(), applied.max_kb.to_string()),
+        ];
+        if let Err(error) = config::save_values(&config_path, &values) {
+            let _ = crate::logger::reload(prev.level, &prev.file, prev.max_kb);
+            return fail_status(
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                1,
+                &error,
+                Value::Null,
+            );
+        }
+        crate::log_info!(
+            "log settings updated level={} max_kb={} file={}",
+            applied.level,
+            applied.max_kb,
+            applied.file
+        );
         return api_preferences(ctx).await;
     }
 
@@ -105,30 +185,33 @@ pub async fn api_save_preferences(ctx: &Ctx) -> Response {
                 }
             }
         }
-        if let Some(raw) = ctx.params.get("terminal_replay") {
-            if !bool01(&raw) {
+        for key in ["terminal_replay", "terminal_open_cwd", "terminal_no_login"] {
+            if let Some(raw) = ctx.params.get(key) {
+                if !bool01(&raw) {
+                    return fail_status(
+                        axum::http::StatusCode::BAD_REQUEST,
+                        1,
+                        "Invalid terminal setting",
+                        Value::Null,
+                    );
+                }
+                values.push((key.to_string(), raw));
+            }
+        }
+        let password = ctx.params.str_or("current_password", "");
+        let totp = ctx.params.str_or("totp_code", "");
+        if let Some(resp) = crate::security::verify_credentials(&ctx.st, &password, &totp).await {
+            return resp;
+        }
+        if !values.is_empty() {
+            if let Err(error) = config::save_values(&config_path, &values) {
                 return fail_status(
-                    axum::http::StatusCode::BAD_REQUEST,
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
                     1,
-                    "Invalid terminal setting",
+                    &error,
                     Value::Null,
                 );
             }
-            values.push(("terminal_replay".to_string(), raw));
-        }
-        if let Some(raw) = ctx.params.get("terminal_open_cwd") {
-            if !bool01(&raw) {
-                return fail_status(
-                    axum::http::StatusCode::BAD_REQUEST,
-                    1,
-                    "Invalid terminal setting",
-                    Value::Null,
-                );
-            }
-            values.push(("terminal_open_cwd".to_string(), raw));
-        }
-        if !values.is_empty() && config::save_values(&config_path, &values).is_err() {
-            eprintln!("Failed to persist terminal preferences to {config_path}");
         }
         return api_preferences(ctx).await;
     }
@@ -165,7 +248,7 @@ pub async fn api_save_preferences(ctx: &Ctx) -> Response {
             }
         }
         if !values.is_empty() && config::save_values(&config_path, &values).is_err() {
-            eprintln!("Failed to persist appearance preferences to {config_path}");
+            crate::log_warn!("Failed to persist appearance preferences to {config_path}");
         }
         return api_preferences(ctx).await;
     }
@@ -207,7 +290,7 @@ pub async fn api_save_preferences(ctx: &Ctx) -> Response {
             ]
         };
         if let Err(e) = config::save_values(&config_path, &values) {
-            eprintln!("Failed to persist window preferences to {config_path}: {e}");
+            crate::log_warn!("Failed to persist window preferences to {config_path}: {e}");
         }
         return api_preferences(ctx).await;
     }
@@ -385,8 +468,6 @@ fn saved_link(ctx: &Ctx) -> Result<SavedLink, Response> {
     })
 }
 
-// Both lists use the same rename/upsert mechanics; their identity rules and
-// whether duplicate legacy entries are all updated remain distinct.
 fn upsert_link<T>(
     items: &mut Vec<T>,
     path: &str,
@@ -414,8 +495,6 @@ fn upsert_link<T>(
     }
 }
 
-// Return None for a missing item and Some(false) at a group boundary. The
-// APIs intentionally use different boundary responses for compatibility.
 fn move_link<T>(
     items: &mut [T],
     matches: impl Fn(&T) -> bool,
@@ -531,7 +610,7 @@ fn load_quick_items(ctx: &Ctx) -> Vec<config::QuickItem> {
         meta::mkdir_p(&item.path);
     }
     if let Err(error) = config::write_quick_items(&ctx.st.settings.config_path, &items) {
-        eprintln!("Failed to seed quick access items: {error}");
+        crate::log_warn!("Failed to seed quick access items: {error}");
     }
     items
 }

@@ -8,7 +8,12 @@ use std::io::{Read, Write};
 use std::os::fd::{FromRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::mpsc;
+use tokio::time::timeout;
+
+const SSH_PTY_TIMEOUT: Duration = Duration::from_secs(15);
+const EARLY_OUTPUT_CAP: usize = 32 * 1024;
 
 pub struct PtySession {
     pub input: File,
@@ -31,22 +36,44 @@ impl PtySession {
 
     pub fn kill(&self) {
         self.closing.store(true, Ordering::Relaxed);
+        let _ = self.resize.send((0, 0));
     }
 }
 
-async fn wait_channel_success(channel: &mut Channel<Msg>, what: &str) -> Result<(), String> {
-    loop {
-        match channel.wait().await {
-            Some(ChannelMsg::Success) => return Ok(()),
-            Some(ChannelMsg::Failure) => {
-                return Err(format!("Remote SSH {what} request was refused"));
-            }
-            Some(ChannelMsg::Close) | None => {
-                return Err(format!("SSH channel closed before {what} started"));
-            }
-            Some(_) => {}
-        }
+fn append_capped(buf: &mut Vec<u8>, chunk: &[u8], cap: usize) {
+    let keep = cap.saturating_sub(buf.len()).min(chunk.len());
+    if keep > 0 {
+        buf.extend_from_slice(&chunk[..keep]);
     }
+}
+
+async fn wait_channel_success(
+    channel: &mut Channel<Msg>,
+    what: &str,
+    mut early: Option<&mut Vec<u8>>,
+) -> Result<(), String> {
+    let wait = async {
+        loop {
+            match channel.wait().await {
+                Some(ChannelMsg::Success) => return Ok(()),
+                Some(ChannelMsg::Failure) => {
+                    return Err(format!("Remote SSH {what} request was refused"));
+                }
+                Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
+                    if let Some(buf) = early.as_deref_mut() {
+                        append_capped(buf, &data, EARLY_OUTPUT_CAP);
+                    }
+                }
+                Some(ChannelMsg::Close) | None => {
+                    return Err(format!("SSH channel closed before {what} started"));
+                }
+                Some(_) => {}
+            }
+        }
+    };
+    timeout(SSH_PTY_TIMEOUT, wait)
+        .await
+        .map_err(|_| format!("Timed out waiting for remote SSH {what}"))?
 }
 
 fn unix_pipe() -> Result<(File, File), String> {
@@ -58,17 +85,14 @@ fn unix_pipe() -> Result<(File, File), String> {
 }
 
 #[cfg(test)]
-pub fn open_pty(target: &Target, cols: u16, rows: u16) -> Result<PtySession, String> {
-    runtime::block_on(open_pty_async(target, cols, rows, false, None)).map(|(pty, _)| pty)
-}
-
-pub fn open_pty_login(
+fn open_pty(
     target: &Target,
     cols: u16,
     rows: u16,
+    login: bool,
     cwd: Option<&str>,
 ) -> Result<(PtySession, bool), String> {
-    runtime::block_on(open_pty_async(target, cols, rows, true, cwd))
+    runtime::block_on(open_pty_async(target, cols, rows, login, cwd))
 }
 
 async fn request_session_pty(
@@ -92,25 +116,26 @@ async fn request_session_pty(
         (russh::Pty::TTY_OP_ISPEED, 38400),
         (russh::Pty::TTY_OP_OSPEED, 38400),
     ];
-    channel
-        .request_pty(
-            true,
-            "xterm-256color",
-            cols as u32,
-            rows as u32,
-            0,
-            0,
-            &modes,
-        )
+    let req = channel.request_pty(
+        true,
+        "xterm-256color",
+        cols as u32,
+        rows as u32,
+        0,
+        0,
+        &modes,
+    );
+    timeout(SSH_PTY_TIMEOUT, req)
         .await
+        .map_err(|_| "Timed out requesting remote SSH PTY".to_string())?
         .map_err(|error| error.to_string())?;
-    wait_channel_success(channel, "PTY").await
+    wait_channel_success(channel, "PTY", None).await
 }
 
 fn login_shell_command(cwd: Option<&str>) -> Option<String> {
     let path = cwd.filter(|value| !value.is_empty())?;
     Some(format!(
-        "cd -- {} 2>/dev/null; exec ${{SHELL:-/bin/sh}} -l",
+        "cd -- {} 2>/dev/null; exec \"${{SHELL:-/bin/sh}}\" -l",
         crate::paths::posix_single_quote(path)
     ))
 }
@@ -120,44 +145,89 @@ async fn restart_session_pty(
     cols: u16,
     rows: u16,
 ) -> Result<Channel<Msg>, String> {
-    let mut channel = lease.open_session().await?;
+    let mut channel = timeout(SSH_PTY_TIMEOUT, lease.open_session())
+        .await
+        .map_err(|_| "Timed out opening remote SSH channel".to_string())??;
     request_session_pty(&mut channel, cols, rows).await?;
     Ok(channel)
 }
 
-async fn open_pty_async(
+async fn open_channel_with_retry(
+    target: &Target,
+    cols: u16,
+    rows: u16,
+) -> Result<(pool::ChannelGuard, Channel<Msg>), String> {
+    let mut retried = false;
+    loop {
+        let lease = pool::lease_terminal(target).await?;
+        match restart_session_pty(&lease, cols, rows).await {
+            Ok(channel) => return Ok((lease, channel)),
+            Err(error) if !retried && !error.contains("refused") => {
+                retried = true;
+                drop(lease);
+                pool::drop_key(target).await;
+                let dev = crate::logger::safe_token(&target.id);
+                crate::log_warn!("remote terminal open retry target={dev}: {error}");
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+async fn try_exec_pty(
+    lease: &pool::ChannelGuard,
+    channel: &mut Channel<Msg>,
+    size: (u16, u16),
+    command: &str,
+    what: &str,
+    early: &mut Vec<u8>,
+) -> Result<bool, String> {
+    let mut captured = Vec::new();
+    let sent = timeout(SSH_PTY_TIMEOUT, channel.exec(true, command))
+        .await
+        .is_ok_and(|res| res.is_ok());
+    let started = if sent {
+        let res = wait_channel_success(channel, what, Some(&mut captured)).await;
+        res.is_ok()
+    } else {
+        false
+    };
+    if started {
+        early.extend_from_slice(&captured);
+    } else {
+        *channel = restart_session_pty(lease, size.0, size.1).await?;
+    }
+    Ok(started)
+}
+
+pub async fn open_pty_async(
     target: &Target,
     cols: u16,
     rows: u16,
     login: bool,
     cwd: Option<&str>,
 ) -> Result<(PtySession, bool), String> {
-    let lease = pool::lease_terminal(target).await?;
-    let mut channel = lease.open_session().await?;
-    request_session_pty(&mut channel, cols, rows).await?;
-    let mut started_login = false;
-    if login {
-        started_login = channel.exec(true, "/bin/login").await.is_ok()
-            && wait_channel_success(&mut channel, "login").await.is_ok();
-        if !started_login {
-            channel = restart_session_pty(&lease, cols, rows).await?;
-        }
-    }
+    let (lease, mut channel) = open_channel_with_retry(target, cols, rows).await?;
+    let size = (cols, rows);
+    let mut early = Vec::new();
+    let login_cmd = "/bin/login";
+    let started_login = if login {
+        try_exec_pty(&lease, &mut channel, size, login_cmd, "login", &mut early).await?
+    } else {
+        false
+    };
     let mut started_cwd_shell = false;
     if !started_login {
-        if let Some(command) = login_shell_command(cwd) {
-            started_cwd_shell = channel.exec(true, command.as_str()).await.is_ok()
-                && wait_channel_success(&mut channel, "shell").await.is_ok();
-            if !started_cwd_shell {
-                channel = restart_session_pty(&lease, cols, rows).await?;
-            }
+        if let Some(cmd) = login_shell_command(cwd) {
+            started_cwd_shell =
+                try_exec_pty(&lease, &mut channel, size, &cmd, "shell", &mut early).await?;
         }
         if !started_cwd_shell {
-            channel
-                .request_shell(true)
+            timeout(SSH_PTY_TIMEOUT, channel.request_shell(true))
                 .await
+                .map_err(|_| "Timed out starting remote SSH shell".to_string())?
                 .map_err(|error| error.to_string())?;
-            wait_channel_success(&mut channel, "shell").await?;
+            wait_channel_success(&mut channel, "shell", Some(&mut early)).await?;
         }
     }
     let (out_r, out_w) = unix_pipe()?;
@@ -166,7 +236,8 @@ async fn open_pty_async(
     let closing = Arc::new(AtomicBool::new(false));
     let closing_task = Arc::clone(&closing);
     runtime::spawn_attached("harbor-ssh-pty", move || {
-        runtime::block_on(pump_pty(channel, in_r, out_w, &mut resize_rx, closing_task));
+        let fut = pump_pty(channel, in_r, out_w, early, &mut resize_rx, closing_task);
+        runtime::block_on(fut);
     })
     .map_err(|_| "Cannot start SSH terminal".to_string())?;
     let needs_inject = cwd.filter(|value| !value.is_empty()).is_some() && !started_cwd_shell;
@@ -186,10 +257,17 @@ async fn pump_pty(
     channel: Channel<Msg>,
     mut stdin: File,
     mut stdout: File,
+    early: Vec<u8>,
     resize: &mut mpsc::UnboundedReceiver<(u32, u32)>,
     closing: Arc<AtomicBool>,
 ) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    if !early.is_empty() {
+        if stdout.write_all(&early).is_err() {
+            return;
+        }
+        let _ = stdout.flush();
+    }
     let (mut read_half, write_half) = channel.split();
     let mut writer = write_half.make_writer();
     let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -219,8 +297,14 @@ async fn pump_pty(
         }
         tokio::select! {
             size = resize.recv() => {
+                if closing.load(Ordering::Relaxed) {
+                    let _ = write_half.close().await;
+                    break;
+                }
                 if let Some((cols, rows)) = size {
-                    let _ = write_half.window_change(cols, rows, 0, 0).await;
+                    if cols > 0 && rows > 0 {
+                        let _ = write_half.window_change(cols, rows, 0, 0).await;
+                    }
                 } else {
                     break;
                 }
@@ -256,7 +340,6 @@ async fn pump_pty(
 mod tests {
     use super::*;
     use std::io::Read;
-    use std::time::Duration;
 
     fn read_pty(reader: &mut File, deadline: std::time::Instant) -> Vec<u8> {
         use std::os::fd::AsRawFd;
@@ -282,6 +365,25 @@ mod tests {
         collected
     }
 
+    #[test]
+    fn login_shell_command_quotes_cwd_and_shell() {
+        assert_eq!(login_shell_command(None), None);
+        assert_eq!(login_shell_command(Some("")), None);
+        assert_eq!(
+            login_shell_command(Some("/tmp/a b")),
+            Some("cd -- '/tmp/a b' 2>/dev/null; exec \"${SHELL:-/bin/sh}\" -l".to_string())
+        );
+    }
+
+    #[test]
+    fn append_capped_preserves_early_output_up_to_limit() {
+        let mut buf = Vec::new();
+        append_capped(&mut buf, b"OpenWrt ", 12);
+        append_capped(&mut buf, b"login: ", 12);
+        append_capped(&mut buf, b"extra", 12);
+        assert_eq!(buf, b"OpenWrt logi");
+    }
+
     #[ignore = "needs HARBOR_E2E_SSH_PORT"]
     #[test]
     fn e2e_russh_pty_runs_a_remote_command() {
@@ -289,7 +391,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let target = crate::ssh::e2e_target("cfg-e2e-pty", 60).expect("HARBOR_E2E_SSH_PORT");
-        let pty = open_pty(&target, 80, 24).expect("russh PTY");
+        let (pty, _) = open_pty(&target, 80, 24, false, None).expect("russh PTY");
         let mut reader = pty.output.try_clone().expect("pty stdout");
         let mut bytes = read_pty(
             &mut reader,

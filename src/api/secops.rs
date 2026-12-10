@@ -1,3 +1,5 @@
+//! Security and wallpaper HTTP endpoint handlers.
+
 use crate::config;
 use crate::reply::{fail_status, ok};
 use crate::security;
@@ -18,6 +20,13 @@ fn post_only(ctx: &Ctx) -> Option<Response> {
     }
 }
 
+fn finish_security(ctx: &Ctx, response: Response) -> Response {
+    if response.status().is_success() {
+        ctx.st.system_access.clear();
+    }
+    response
+}
+
 pub async fn api_security_state(ctx: &Ctx) -> Response {
     security::api_state(&ctx.st).await
 }
@@ -27,14 +36,17 @@ pub async fn api_security_password(ctx: &Ctx) -> Response {
         return response;
     }
     let current = ctx.params.str_or("current_password", "");
+    let totp = ctx.params.str_or("totp_code", "");
     let new_password = ctx
         .params
         .get("new_password")
         .or_else(|| ctx.params.get("password"))
         .unwrap_or_default();
     let confirm = ctx.params.get("confirm_password");
-    ctx.st.system_access.clear();
-    security::api_change_password(&ctx.st, &current, &new_password, confirm.as_deref()).await
+    let response =
+        security::api_change_password(&ctx.st, &current, &totp, &new_password, confirm.as_deref())
+            .await;
+    finish_security(ctx, response)
 }
 
 pub async fn api_security_account(ctx: &Ctx) -> Response {
@@ -42,21 +54,20 @@ pub async fn api_security_account(ctx: &Ctx) -> Response {
         return response;
     }
     let current = ctx.params.str_or("current_password", "");
+    let totp = ctx.params.str_or("totp_code", "");
     let username = ctx.params.get("username");
     let new_password = ctx.params.get("new_password");
     let confirm = ctx.params.get("confirm_password");
     let response = security::api_change_account(
         &ctx.st,
         &current,
+        &totp,
         username.as_deref(),
         new_password.as_deref(),
         confirm.as_deref(),
     )
     .await;
-    if response.status().is_success() {
-        ctx.st.system_access.clear();
-    }
-    response
+    finish_security(ctx, response)
 }
 
 pub async fn api_security_username(ctx: &Ctx) -> Response {
@@ -64,9 +75,10 @@ pub async fn api_security_username(ctx: &Ctx) -> Response {
         return response;
     }
     let current = ctx.params.str_or("current_password", "");
+    let totp = ctx.params.str_or("totp_code", "");
     let name = ctx.params.str_or("username", "");
-    ctx.st.system_access.clear();
-    security::api_change_username(&ctx.st, &current, &name).await
+    let response = security::api_change_username(&ctx.st, &current, &totp, &name).await;
+    finish_security(ctx, response)
 }
 
 pub async fn api_security_totp_setup(ctx: &Ctx) -> Response {
@@ -74,16 +86,17 @@ pub async fn api_security_totp_setup(ctx: &Ctx) -> Response {
         return response;
     }
     let current = ctx.params.str_or("current_password", "");
-    ctx.st.system_access.clear();
-    security::api_totp_setup(&ctx.st, &current).await
+    let totp = ctx.params.str_or("totp_code", "");
+    let response = security::api_totp_setup(&ctx.st, &current, &totp).await;
+    finish_security(ctx, response)
 }
 
 pub async fn api_security_totp_cancel(ctx: &Ctx) -> Response {
     if let Some(response) = post_only(ctx) {
         return response;
     }
-    ctx.st.system_access.clear();
-    security::api_totp_cancel(&ctx.st).await
+    let response = security::api_totp_cancel(&ctx.st).await;
+    finish_security(ctx, response)
 }
 
 pub async fn api_security_totp_enable(ctx: &Ctx) -> Response {
@@ -91,8 +104,8 @@ pub async fn api_security_totp_enable(ctx: &Ctx) -> Response {
         return response;
     }
     let code = ctx.params.str_or("code", "");
-    ctx.st.system_access.clear();
-    security::api_totp_enable(&ctx.st, &code).await
+    let response = security::api_totp_enable(&ctx.st, &code).await;
+    finish_security(ctx, response)
 }
 
 pub async fn api_security_totp_disable(ctx: &Ctx) -> Response {
@@ -101,8 +114,8 @@ pub async fn api_security_totp_disable(ctx: &Ctx) -> Response {
     }
     let password = ctx.params.str_or("password", "");
     let code = ctx.params.str_or("code", "");
-    ctx.st.system_access.clear();
-    security::api_totp_disable(&ctx.st, &password, &code).await
+    let response = security::api_totp_disable(&ctx.st, &password, &code).await;
+    finish_security(ctx, response)
 }
 
 fn count_param(ctx: &Ctx) -> usize {

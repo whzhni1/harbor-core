@@ -1,3 +1,5 @@
+//! Remote SSH device registry, tool probing, listing and background task dispatch.
+
 use crate::meta;
 use crate::params::Params;
 use crate::paths::{join_path, normalize_path, parent_path, path_name, valid_component};
@@ -166,7 +168,7 @@ pub fn devices(st: &AppState) -> Vec<Device> {
         });
     }
     if legacy_passwords_present && scrub_plaintext_passwords(st).is_err() {
-        eprintln!("harbor-core: cannot scrub obsolete plaintext passwords from UCI");
+        crate::log_warn!("cannot scrub obsolete plaintext passwords from UCI");
     }
     result
 }
@@ -731,6 +733,13 @@ pub(crate) fn invalidate_tool_info(target: &Target) {
 
 fn tool_info(target: Option<&Target>) -> RResult<ToolInfo> {
     tool_info_cached(target, false)
+}
+
+pub(crate) fn detected_installer(target: &Target) -> Option<String> {
+    tool_info(Some(target))
+        .ok()
+        .map(|info| info.installer)
+        .filter(|name| !name.is_empty() && name != "none")
 }
 
 fn tool_info_cached(target: Option<&Target>, fresh: bool) -> RResult<ToolInfo> {

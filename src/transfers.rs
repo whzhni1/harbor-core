@@ -284,7 +284,7 @@ pub fn clean_orphan_staging(max_age_hours: u64) {
     }
     remove_empty_staging_roots();
     if removed > 0 {
-        eprintln!("harbor-core: removed {removed} orphan upload staging area(s)");
+        crate::log_info!("removed {removed} orphan upload staging area(s)");
     }
 }
 

@@ -1,3 +1,4 @@
+/* Desktop window manager for floating dialogs, tool windows and taskbar controls. */
 
 (function (HF) {
     HF.window_manager = (function() {
@@ -5,6 +6,18 @@
 
         function clamp(value, minimum, maximum) {
             return Math.max(minimum, Math.min(maximum, value));
+        }
+
+        function clone_rect(rect) {
+            if (!rect) {
+                return null;
+            }
+            return {
+                left: Number(rect.left || 0),
+                top: Number(rect.top || 0),
+                width: Number(rect.width || 0),
+                height: Number(rect.height || 0)
+            };
         }
 
         function point_from_event(event) {
@@ -360,13 +373,39 @@
             };
         };
 
-        DesktopWindowManager.prototype.apply_rect = function(record, rect) {
+        DesktopWindowManager.prototype.is_auto_height = function(record) {
+            return !!(record && record.options && record.options.autoHeight && !record.maximized && !record.user_resized);
+        };
+
+        DesktopWindowManager.prototype.apply_rect = function(record, rect, preserve_desired) {
             var next = this.clamp_rect(record, rect);
+            if (this.is_auto_height(record)) {
+                var area = this.work_area();
+                var margin = this.is_compact() ? 4 : 8;
+                var max_height = Math.max(1, area.height - margin * 2);
+                record.element.style.width = Math.round(next.width) + 'px';
+                record.element.style.height = 'auto';
+                record.element.style.maxHeight = Math.round(max_height) + 'px';
+                var measured_height = record.element.getBoundingClientRect().height;
+                if (measured_height > 0) {
+                    next = this.clamp_rect(record, {
+                        left: rect.left,
+                        top: rect.top,
+                        width: next.width,
+                        height: measured_height
+                    });
+                }
+            } else {
+                record.element.style.maxHeight = '';
+                record.element.style.width = Math.round(next.width) + 'px';
+                record.element.style.height = Math.round(next.height) + 'px';
+            }
             record.rect = next;
+            if (!preserve_desired && !record.maximized) {
+                record.desired_rect = clone_rect(next);
+            }
             record.element.style.left = Math.round(next.left) + 'px';
             record.element.style.top = Math.round(next.top) + 'px';
-            record.element.style.width = Math.round(next.width) + 'px';
-            record.element.style.height = Math.round(next.height) + 'px';
         };
 
         DesktopWindowManager.prototype.preferred_size = function(record, measured) {
@@ -578,9 +617,9 @@
                 this.restore_size(record);
                 return;
             }
-            record.restore_rect = this.get_rect(record);
+            record.restore_rect = clone_rect(record.desired_rect || this.get_rect(record));
             record.maximized = true;
-            this.apply_rect(record, this.maximized_rect());
+            this.apply_rect(record, this.maximized_rect(), true);
             record.element.classList.add('fm-window-maximized');
             this.set_maximize_button(record);
             this.focus(record);
@@ -594,7 +633,9 @@
             record.maximized = false;
             record.element.classList.remove('fm-window-maximized');
             this.reset_chrome(record);
-            this.apply_rect(record, record.restore_rect || this.initial_rect(record));
+            var target = clone_rect(record.restore_rect || record.desired_rect || this.initial_rect(record));
+            record.desired_rect = clone_rect(target);
+            this.apply_rect(record, target, true);
             this.set_maximize_button(record);
             if (!record.minimized) {
                 this.focus(record);
@@ -610,12 +651,7 @@
             }
             this.stop_record_interaction(record);
             record.rect = this.get_rect(record);
-            record.minimized_rect = {
-                left: record.rect.left,
-                top: record.rect.top,
-                width: record.rect.width,
-                height: record.rect.height
-            };
+            record.minimized_rect = clone_rect(record.desired_rect || record.rect);
             record.minimized = true;
             record.element.style.display = 'none';
             record.element.classList.remove('fm-window-focused');
@@ -633,9 +669,11 @@
             record.minimized = false;
             record.element.style.display = record.display_mode || 'flex';
             if (record.maximized) {
-                this.apply_rect(record, this.maximized_rect());
+                this.apply_rect(record, this.maximized_rect(), true);
             } else {
-                this.apply_rect(record, record.minimized_rect || record.rect || this.initial_rect(record));
+                var target = clone_rect(record.minimized_rect || record.desired_rect || record.rect || this.initial_rect(record));
+                record.desired_rect = clone_rect(target);
+                this.apply_rect(record, target, true);
             }
             this.focus(record);
         };
@@ -907,7 +945,13 @@
                 start_rect = this.get_rect(record);
                 start_rect.left = Math.max(8, start_point.x - Math.min(start_rect.width * 0.45, 180));
                 start_rect.top = Math.max(8, start_point.y - 20);
-                this.apply_rect(record, start_rect);
+                this.apply_rect(record, start_rect, true);
+                if (record.desired_rect) {
+                    record.desired_rect.left = record.rect.left;
+                    record.desired_rect.top = record.rect.top;
+                } else {
+                    record.desired_rect = clone_rect(record.rect);
+                }
                 start_rect = this.get_rect(record);
             }
             if (original_maximized && kind === 'resize') {
@@ -956,7 +1000,15 @@
                         event.pointerId !== undefined) {
                     try { interaction_target.releasePointerCapture(event.pointerId); } catch (error) {}
                 }
-                if (record.element.isConnected && record.element.style.display !== 'none') record.rect = manager.get_rect(record);
+                if (record.element.isConnected && record.element.style.display !== 'none') {
+                    record.rect = manager.get_rect(record);
+                    if (kind === 'resize' && interaction_moved) {
+                        record.desired_rect = clone_rect(record.rect);
+                    } else if (kind === 'drag' && interaction_moved && record.desired_rect) {
+                        record.desired_rect.left = record.rect.left;
+                        record.desired_rect.top = record.rect.top;
+                    }
+                }
                 if (kind === 'drag' && !interaction_moved) {
                     manager.reveal_for_page_operation();
                 }
@@ -986,7 +1038,13 @@
                         top: start_rect.top + dy,
                         width: start_rect.width,
                         height: start_rect.height
-                    });
+                    }, true);
+                    if (record.desired_rect) {
+                        record.desired_rect.left = record.rect.left;
+                        record.desired_rect.top = record.rect.top;
+                    } else {
+                        record.desired_rect = clone_rect(record.rect);
+                    }
                     return;
                 }
 
@@ -1016,6 +1074,7 @@
                     next.top = clamp(start_rect.top + dy, area.top + margin, start_rect.top + start_rect.height - min_height);
                     next.height = start_rect.top + start_rect.height - next.top;
                 }
+                record.user_resized = true;
                 manager.apply_rect(record, next);
             }
 
@@ -1056,7 +1115,9 @@
                 closed: false,
                 initialized: false,
                 rect: null,
+                desired_rect: null,
                 restore_rect: null,
+                user_resized: false,
                 before_close: options.beforeClose || null,
                 on_close: options.onClose || null,
                 icon: options.icon || 'file',
@@ -1143,6 +1204,7 @@
             }
             var record = element._fmWindow;
             var shared_size = element.getAttribute('data-window-size') === 'shared';
+            var auto_height = element.getAttribute('data-window-size') === 'auto';
             var reopening = record && record.closed;
             if (!record) {
                 var header = element.querySelector('.fm-dialog-header');
@@ -1153,7 +1215,8 @@
                     titleNode: header ? header.querySelector('.fm-dialog-title') : null,
                     minWidth: shared_size ? 390 : 260,
                     minHeight: shared_size ? 270 : 140,
-                    persistSize: shared_size
+                    persistSize: shared_size,
+                    autoHeight: auto_height
                 });
                 if (header) {
                     header.classList.add('fm-window-titlebar');
@@ -1164,7 +1227,10 @@
             record.display_mode = display_mode || record.display_mode || 'flex';
             record.closed = false;
             record.minimized = false;
-            this.show(record, !record.initialized || shared_size && reopening && !record.maximized);
+            if (auto_height) {
+                record.user_resized = false;
+            }
+            this.show(record, !record.initialized || (auto_height || shared_size && reopening) && !record.maximized);
             return record;
         };
 
@@ -1178,11 +1244,22 @@
             if (!record.initialized || first_open) {
                 this.render_taskbar();
                 record.initialized = true;
+                if (this.is_auto_height(record)) {
+                    var area = this.work_area();
+                    var margin = this.is_compact() ? 4 : 8;
+                    record.element.style.width = '';
+                    record.element.style.height = 'auto';
+                    record.element.style.maxHeight = Math.max(1, Math.round(this.taskbar_top(area) - area.top - margin * 2)) + 'px';
+                }
                 this.apply_rect(record, this.initial_rect(record));
             } else if (record.maximized) {
-                this.apply_rect(record, this.maximized_rect());
+                this.apply_rect(record, this.maximized_rect(), true);
             } else {
-                this.apply_rect(record, record.rect || this.initial_rect(record));
+                var target = record.desired_rect || record.rect || this.initial_rect(record);
+                if (!record.desired_rect) {
+                    record.desired_rect = clone_rect(target);
+                }
+                this.apply_rect(record, target, true);
             }
             this.focus(record);
         };
@@ -1285,9 +1362,13 @@
                         return;
                     }
                     if (record.maximized) {
-                        manager.apply_rect(record, manager.maximized_rect());
+                        manager.apply_rect(record, manager.maximized_rect(), true);
                     } else {
-                        manager.apply_rect(record, record.rect || manager.get_rect(record));
+                        var target = record.desired_rect || record.rect || manager.get_rect(record);
+                        if (!record.desired_rect) {
+                            record.desired_rect = clone_rect(target);
+                        }
+                        manager.apply_rect(record, target, true);
                     }
                 });
             };

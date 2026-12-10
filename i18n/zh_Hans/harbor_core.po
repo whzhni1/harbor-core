@@ -9,7 +9,6 @@ msgstr ""
 "Language: zh_Hans\n"
 "Plural-Forms: nplurals=1; plural=0;\n"
 
-# --- login page -------------------------------------------------------------
 msgid "Sign in"
 msgstr "登录"
 
@@ -49,7 +48,6 @@ msgstr "上一首"
 msgid "Next track"
 msgstr "下一首"
 
-# --- daemon messages -------------------------------------------------------
 msgid "Authentication required"
 msgstr "需要登录验证"
 
@@ -227,9 +225,6 @@ msgstr "未知的壁纸"
 msgid "Unknown wallpaper mode"
 msgstr "未知的壁纸模式"
 
-msgid "The current password is not correct"
-msgstr "当前密码不正确"
-
 msgid "The new password is too short"
 msgstr "新密码太短"
 
@@ -368,17 +363,11 @@ msgstr "安全验证"
 msgid "Verify system-folder access"
 msgstr "验证系统文件夹访问"
 
-msgid "Two-factor code, if enabled"
-msgstr "如已启用，请输入两步验证码"
-
 msgid "Auto-lock after timeout"
 msgstr "超时后自动锁定"
 
 msgid "Timeout duration in minutes"
 msgstr "超时时长（分钟）"
-
-msgid "Verify and open"
-msgstr "验证并打开"
 
 msgid "System folder access requires verification"
 msgstr "访问系统文件夹需要重新验证"
@@ -518,5 +507,14 @@ msgstr "打开此设备需要 openssh-sftp-server"
 msgid "sftp is provided by the remote device"
 msgstr "sftp 由远端设备提供"
 
-msgid "SSH uses the built-in russh client; this tool is not installed locally"
-msgstr "SSH 由内置 russh 完成，不会在本机安装此工具"
+msgid "Invalid log level"
+msgstr "无效的日志级别"
+
+msgid "Invalid log max size"
+msgstr "无效的日志大小上限"
+
+msgid "Log path cannot be a symlink"
+msgstr "日志路径不能是符号链接"
+
+msgid "Log path is not a regular file"
+msgstr "日志路径不是普通文件"

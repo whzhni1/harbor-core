@@ -15,8 +15,6 @@ static ARCHIVE_START_LOCK: Mutex<()> = Mutex::new(());
 static PACKAGE_START_LOCK: Mutex<()> = Mutex::new(());
 static THUMBNAIL_START_LOCK: Mutex<()> = Mutex::new(());
 
-// Archive preflight may walk directories or inspect a compressed file. Run
-// it off the async executor, and let concurrent starts fail busy immediately.
 struct StartRequestGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
 impl Drop for StartRequestGuard {
     fn drop(&mut self) {
@@ -393,9 +391,6 @@ fn missing_archive_tool(error: ArchiveError) -> Response {
     fail(2, &error.message, data)
 }
 
-// Bounded, cancellable subprocess capture for archive listings. In
-// particular, never allocate all of a hostile archive's listing or leave a
-// decompressor running after the HTTP future disappears.
 fn bounded_listing(
     program: &str,
     args: &[String],
@@ -500,8 +495,6 @@ fn bounded_listing(
         }
         match child.try_wait() {
             Ok(Some(status)) => {
-                // Drain data already in the pipe but never wait for an inherited
-                // descriptor to reach EOF after the direct child has exited.
                 loop {
                     let before = output.len();
                     let (too_much, _) = drain(&mut stdout, &mut output, cap);
@@ -582,8 +575,6 @@ pub fn parse_archive_entries(
         seen.insert(name.clone());
         entries.push(json!({ "name": name, "dir": is_dir, "size": if with_sizes { json!(size) } else { Value::Null } }));
     }
-    // Include inferred parent directories, but never exceed the same limit or
-    // permit one deeply nested name to cause quadratic allocation.
     for entry in entries.clone() {
         let name = entry["name"].as_str().unwrap_or("");
         let parts: Vec<&str> = name.split('/').collect();
@@ -613,9 +604,6 @@ pub fn parse_archive_entries(
     (entries, truncated)
 }
 
-// BSD tar escapes control characters in listings. A strict pair of plain and
-// verbose listings is used only for non-tar formats; ordinary tar streams are
-// inspected by their binary headers (BusyBox listing is not trustworthy).
 pub(crate) fn parse_safe_bsdtar_listing(
     names: &[String],
     verbose: &[String],
@@ -807,7 +795,7 @@ fn managed_local_status(ctx: &Ctx, state_file: &str, operation: &str) -> Option<
     let want = ctx.params.get("task_id").filter(|id| !id.is_empty());
     let id = match want {
         Some(ref id) if id.len() == 32 && id.chars().all(|c| c.is_ascii_hexdigit()) => id.clone(),
-        Some(_) => return None, // older single-slot identifier
+        Some(_) => return None,
         None => current.as_ref()?.get("task_id")?.as_str()?.to_string(),
     };
     if id.len() != 32 || !id.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -842,12 +830,8 @@ fn local_job_busy(ctx: &Ctx, state_file: &str, rcfile: &str) -> bool {
                 if status["done"] == json!(false) {
                     return true;
                 }
-                // If the service died before recording a PID, do not start a
-                // second potentially mutating task without operator review.
                 if status["state"] == json!("unknown") && !tasks::task_finished(rcfile) {
                     let pid = state["pid"].as_i64().unwrap_or(0);
-                    // An unrecorded PID or a still-live PID with an unverified
-                    // identity could be the old worker. Never overlap it.
                     if pid == 0 || tasks::process_alive(pid) {
                         return true;
                     }
@@ -1034,9 +1018,6 @@ fn api_archive_create_start_blocking(
         "done": false, "success": false, "state": "running", "started": meta::now_secs()
     });
     if existing.is_some() {
-        // Do not remove the old target in the HTTP/preflight path: launching
-        // a registry worker can still fail. Perform that side effect only in
-        // the scheduled process, whose result can be reconciled by task id.
         let mut wrapper = vec![
             "-c".to_string(),
             "target=$1; shift; rm -rf -- \"$target\" || exit; exec \"$@\"".to_string(),
@@ -1140,8 +1121,6 @@ fn api_archive_extract_start_blocking(
         Ok(names) => names,
         Err(message) => return fail(1, &message, Value::Null),
     };
-    // Validate the whole archive, including legacy header aliases: extractors
-    // differ on PAX/GNU extensions and selection matching.
     let all_paths = archive_selection_paths(&archive_members, None).unwrap_or_default();
     for member in &all_paths {
         if let Err(error) = ctx.create_path(&join_path(&dest_dir, member)) {
@@ -1295,8 +1274,6 @@ pub(crate) fn archive_selection_paths(
     Ok(paths)
 }
 
-// -T expects the archive's original spelling (notably leading './'). Expanding
-// selected directories also handles archives that omit explicit dir entries.
 pub(crate) fn archive_selection_arguments(
     archive_members: &[crate::archive_inspect::Member],
     selected: Option<&[String]>,
@@ -1324,10 +1301,6 @@ pub(crate) fn archive_selection_arguments(
             continue;
         }
         let selector = &member.selector;
-        // GNU tar treats '-' lines in -T as options; BSD tar treats glob
-        // metacharacters as patterns. Never turn a member into either.
-        // Listing a directory and its children together makes GNU tar exit 2
-        // ("Not found in archive") after the directory has already been read.
         if selector.starts_with('-') || selector.contains(['*', '?', '[', ']']) {
             return Err("This archive member cannot be selected safely".into());
         }
@@ -1525,15 +1498,8 @@ fn start_tool_install(
     tool: &str,
     cancelled: &std::sync::atomic::AtomicBool,
 ) -> Response {
-    if !crate::tools::valid_name(tool) {
+    if tool == "sftp" || crate::tools::package_for(tool).is_empty() {
         return fail(1, "Invalid tool name", Value::Null);
-    }
-    if matches!(tool, "ssh" | "sshpass" | "sftp" | "scp" | "timeout") {
-        return fail(
-            1,
-            "SSH uses the built-in russh client; this tool is not installed locally",
-            Value::Null,
-        );
     }
     let already = crate::remote::local_tool_available(tool);
     if already {
@@ -1754,8 +1720,6 @@ fn thumbnail_jobs(
             continue;
         }
         let path = it["path"].as_str().unwrap_or("").to_string();
-        // Directory listing is not an authorization grant for each entry:
-        // links may point outside the permitted roots or into system folders.
         if ctx.read_path(&path).is_err() {
             continue;
         }
@@ -1966,7 +1930,6 @@ pub async fn api_thumbnail_generate_status(ctx: &Ctx) -> Response {
 }
 
 #[cfg(test)]
-// Fixture tests intentionally serialize shared environment/process state across awaits.
 #[allow(clippy::await_holding_lock)]
 mod tests {
     use super::*;
@@ -2341,8 +2304,6 @@ mod tests {
             } else {
                 std::process::Command::new("tar")
             };
-            // Ubuntu's BusyBox 1.37 tar has no -T. Member names as operands
-            // still prove the archive's original spelling is what we selected.
             if busybox && !busybox_tar_supports_minus_t() {
                 cmd.args(["-x", "-v", "-f", archive.to_str().unwrap()]);
                 cmd.args(&selectors);

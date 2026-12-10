@@ -117,40 +117,18 @@
         });
     };
 
-    var UPDATE_TASK_STORAGE_KEY = 'harbor-core-update-task';
-
-    function save_update_task_id(taskId) {
-        try { window.localStorage.setItem(UPDATE_TASK_STORAGE_KEY, taskId); } catch (_) {}
-    }
-
-    function saved_update_task_id() {
-        try {
-            var taskId = window.localStorage.getItem(UPDATE_TASK_STORAGE_KEY) || '';
-            return /^[A-Za-z0-9_-]{1,64}$/.test(taskId) ? taskId : '';
-        } catch (_) { return ''; }
-    }
-
-    function clear_saved_update_task_id() {
-        try { window.localStorage.removeItem(UPDATE_TASK_STORAGE_KEY); } catch (_) {}
-    }
-
-    HF.resume_update_task = function resume_update_task() {
-        var taskId = saved_update_task_id();
-        if (!taskId || HF.state.update_task_resuming) return;
-        HF.state.update_task_resuming = true;
-        HF.state.update_poll_failures = 0;
+    function open_update_progress_dialog(message) {
         HF.state.install_item = { name: 'Harbor File Pro', ext: 'repository' };
         HF.update_package_install_view({
             done: false,
             success: false,
-            message: HF.labels.installing_update,
+            message: message,
             package_type: 'repository',
             installer: 'update'
         });
-        HF.set_install_progress(true, 0, HF.labels.installing_update);
+        HF.set_install_progress(true, 0, message);
         HF.open_modal('fm_package_install_dialog');
-        HF.poll_update_status(taskId);
-    };
+    }
 
     HF.stop_update_poll = function stop_update_poll() {
         if (HF.state.update_poll_timer) {
@@ -176,6 +154,7 @@
     };
 
     HF.poll_update_status = function poll_update_status(task_id) {
+        if (HF.state.update_task_id !== task_id) return;
         HF.stop_update_poll();
         HF.Util.ajax({
             url: HF.api.update_status,
@@ -183,6 +162,7 @@
             data: { task_id: task_id },
             dataType: 'json',
             success: function(res) {
+                if (HF.state.update_task_id !== task_id) return;
                 HF.state.update_poll_failures = 0;
                 if (!res || res.code !== 0) {
                     HF.set_error_status((res && res.message) || HF.labels.request_failed);
@@ -232,16 +212,17 @@
                     return;
                 }
                 HF.set_install_progress(false, 0);
-                clear_saved_update_task_id();
-                HF.state.update_task_resuming = false;
+                HF.state.update_task_id = '';
+                HF.close_modal();
                 if (task.success) {
                     HF.set_status(HF.labels.update_finished, 'success');
+                } else {
+                    HF.set_status(task.message || HF.labels.install_failed, 'error');
                 }
             },
             error: function() {
+                if (HF.state.update_task_id !== task_id) return;
                 HF.state.update_poll_failures = (HF.state.update_poll_failures || 0) + 1;
-                // A changed binary version after restart is not authoritative task status.
-                // Keep asking the updater for its persisted result; never infer success.
                 if (HF.state.update_poll_failures === 2) {
                     HF.set_status(HF.labels.installing_update, '');
                 }
@@ -257,25 +238,15 @@
         if (job && (!job.data.done || job.data.state === 'missing')) { HF.show_package_install(job); return; }
         HF.close_modal();
         HF.state.update_poll_failures = 0;
-        HF.state.install_item = { name: 'Harbor File Pro', ext: 'repository' };
-        HF.update_package_install_view({
-            done: false,
-            success: false,
-            message: HF.labels.downloading_update,
-            package_type: 'repository',
-            installer: 'update'
-        });
-        HF.set_install_progress(true, 0, HF.labels.downloading_update);
-        HF.open_modal('fm_package_install_dialog');
+        HF.state.update_task_id = '';
+        open_update_progress_dialog(HF.labels.downloading_update);
         HF.request_write(HF.api.update_start, { language: HF.update_language() }, '', function(data) {
             if (data && data.task_id) {
-                save_update_task_id(data.task_id);
-                HF.state.update_task_resuming = true;
+                HF.state.update_task_id = data.task_id;
                 HF.poll_update_status(data.task_id);
             }
         }, function(message, res) {
-            clear_saved_update_task_id();
-            HF.state.update_task_resuming = false;
+            HF.state.update_task_id = '';
             HF.set_install_progress(false, 0);
             HF.update_package_install_view({
                 done: true,
@@ -284,6 +255,8 @@
                 package_type: 'repository',
                 installer: 'update'
             });
+            HF.close_modal();
+            HF.set_status(message || HF.labels.install_failed, 'error');
         }, { quietError: true });
     };
 

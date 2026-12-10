@@ -111,25 +111,10 @@ pub async fn api_save_root_policy(ctx: &Ctx) -> Response {
     };
     let (policy, roots, excluded_roots) = (policy, roots, excluded_roots);
 
-    let current_password = ctx.params.str_or("current_password", "");
-    if !crate::security::check_password(&ctx.st, &current_password) {
-        return fail_status(
-            StatusCode::UNAUTHORIZED,
-            1,
-            "Password verification failed",
-            Value::Null,
-        );
-    }
-    if crate::security::is_enabled(&ctx.st) {
-        let code = ctx.params.str_or("totp_code", "");
-        if !crate::security::verify_active_code(&ctx.st, &code) {
-            return fail_status(
-                StatusCode::UNAUTHORIZED,
-                1,
-                "Two-factor verification failed",
-                Value::Null,
-            );
-        }
+    let password = ctx.params.str_or("current_password", "");
+    let totp = ctx.params.str_or("totp_code", "");
+    if let Some(resp) = crate::security::verify_credentials(&ctx.st, &password, &totp).await {
+        return resp;
     }
 
     if let Err(error) = crate::config::save_root_policy(

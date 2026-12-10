@@ -1,3 +1,5 @@
+//! Account credentials, password verification and TOTP management.
+
 use crate::auth;
 use crate::reply::{fail_status, ok};
 use crate::state::AppState;
@@ -5,6 +7,7 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use serde_json::{json, Value};
 use std::fs;
+use std::sync::Arc;
 
 pub const DEFAULT_USERNAME: &str = "admin";
 pub const MIN_PASSWORD: usize = 6;
@@ -204,6 +207,35 @@ pub fn check_password(st: &AppState, password: &str) -> bool {
     }
 }
 
+pub async fn verify_credentials(
+    st: &Arc<AppState>,
+    password: &str,
+    totp_code: &str,
+) -> Option<Response> {
+    let state = Arc::clone(st);
+    let given = password.to_string();
+    let task = tokio::task::spawn_blocking(move || check_password(&state, &given));
+    if !task.await.unwrap_or(false) {
+        crate::log_warn!("security verification failed: wrong password");
+        return Some(fail_status(
+            StatusCode::FORBIDDEN,
+            1,
+            "Password verification failed",
+            Value::Null,
+        ));
+    }
+    if is_enabled(st) && !verify_active_code(st, totp_code) {
+        crate::log_warn!("security verification failed: invalid 2FA code");
+        return Some(fail_status(
+            StatusCode::FORBIDDEN,
+            1,
+            "Two-factor verification failed",
+            Value::Null,
+        ));
+    }
+    None
+}
+
 pub fn set_username(st: &AppState, name: &str) -> Result<(), ()> {
     write_private(&st.settings.state_dir, "username", name.trim()).map_err(|_| ())
 }
@@ -271,10 +303,6 @@ fn bad(message: &str) -> Response {
     fail_status(StatusCode::BAD_REQUEST, 1, message, Value::Null)
 }
 
-fn denied(message: &str) -> Response {
-    fail_status(StatusCode::FORBIDDEN, 1, message, Value::Null)
-}
-
 fn password_problem(password: &str) -> Option<&'static str> {
     let len = password.chars().count();
     if len < MIN_PASSWORD {
@@ -288,29 +316,18 @@ fn password_problem(password: &str) -> Option<&'static str> {
     }
 }
 
-#[allow(clippy::result_large_err)]
-fn require_current_password(st: &AppState, current: &str) -> std::result::Result<(), Response> {
-    if st.password_hash().is_none() && current.is_empty() {
-        return Ok(());
-    }
-    if check_password(st, current) {
-        Ok(())
-    } else {
-        Err(denied("The current password is not correct"))
-    }
-}
-
 pub async fn api_state(st: &AppState) -> Response {
     ok(state_json(st))
 }
 
 pub async fn api_change_password(
-    st: &AppState,
+    st: &Arc<AppState>,
     current: &str,
+    totp_code: &str,
     new_password: &str,
     confirm: Option<&str>,
 ) -> Response {
-    if let Err(response) = require_current_password(st, current) {
+    if let Some(response) = verify_credentials(st, current, totp_code).await {
         return response;
     }
     if let Some(problem) = password_problem(new_password) {
@@ -339,8 +356,13 @@ pub async fn api_change_password(
     ok(body)
 }
 
-pub async fn api_change_username(st: &AppState, current: &str, name: &str) -> Response {
-    if let Err(response) = require_current_password(st, current) {
+pub async fn api_change_username(
+    st: &Arc<AppState>,
+    current: &str,
+    totp_code: &str,
+    name: &str,
+) -> Response {
+    if let Some(response) = verify_credentials(st, current, totp_code).await {
         return response;
     }
     let name = name.trim();
@@ -365,13 +387,14 @@ pub async fn api_change_username(st: &AppState, current: &str, name: &str) -> Re
 }
 
 pub async fn api_change_account(
-    st: &AppState,
+    st: &Arc<AppState>,
     current: &str,
+    totp_code: &str,
     requested_username: Option<&str>,
     new_password: Option<&str>,
     confirm: Option<&str>,
 ) -> Response {
-    if let Err(response) = require_current_password(st, current) {
+    if let Some(response) = verify_credentials(st, current, totp_code).await {
         return response;
     }
 
@@ -438,8 +461,8 @@ pub async fn api_change_account(
     ok(body)
 }
 
-pub async fn api_totp_setup(st: &AppState, current: &str) -> Response {
-    if let Err(response) = require_current_password(st, current) {
+pub async fn api_totp_setup(st: &Arc<AppState>, current: &str, totp_code: &str) -> Response {
+    if let Some(response) = verify_credentials(st, current, totp_code).await {
         return response;
     }
     let secret = generate_secret();
@@ -497,12 +520,9 @@ pub async fn api_totp_enable(st: &AppState, code: &str) -> Response {
     ok(body)
 }
 
-pub async fn api_totp_disable(st: &AppState, password: &str, code: &str) -> Response {
-    if let Err(response) = require_current_password(st, password) {
+pub async fn api_totp_disable(st: &Arc<AppState>, password: &str, code: &str) -> Response {
+    if let Some(response) = verify_credentials(st, password, code).await {
         return response;
-    }
-    if is_enabled(st) && !verify_active_code(st, code) {
-        return bad("That code is not valid");
     }
     if clear_totp(st).is_err() {
         return fail_status(

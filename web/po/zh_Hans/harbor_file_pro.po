@@ -1,3 +1,4 @@
+# Simplified Chinese (zh_Hans) frontend translation catalog for Harbor File Pro.
 msgid ""
 msgstr ""
 "Project-Id-Version: Harbor File\n"
@@ -6,7 +7,7 @@ msgstr ""
 "Content-Transfer-Encoding: 8bit\n"
 "Language: zh_Hans\n"
 "Plural-Forms: nplurals=1; plural=0;\n"
-# Harbor File
+
 msgid "%s is not available on this system"
 msgstr "%s 在此系统上不可用"
 
@@ -61,7 +62,6 @@ msgstr "目标路径不是目录"
 msgid "GraphicsMagick is not installed"
 msgstr "未安装 GraphicsMagick"
 
-# view/harbor_file_pro/index.htm
 msgid "%s is not installed"
 msgstr "%s 未安装"
 
@@ -258,8 +258,8 @@ msgstr "重连后先回放缓冲区中的输出，避免错过内容。"
 msgid "Passwordless login"
 msgstr "免密登录"
 
-msgid "Skip the system login prompt and open a shell as the Harbor process user. Confirm your Harbor password to turn this on."
-msgstr "跳过系统登录提示，以 Harbor 进程用户直接打开 shell。开启前需要验证 Harbor 密码。"
+msgid "Open the terminal without entering a username or password."
+msgstr "打开终端免输入用户名与密码"
 
 msgid "Open in current directory"
 msgstr "自动切换到当前目录"
@@ -1134,8 +1134,6 @@ msgstr "字节"
 msgid "of"
 msgstr "共"
 
-# luci/controller/harbor_file_pro.lua / util.lua / fs.lua / prefs.lua / tools.lua
-
 msgid "Archive task ended unexpectedly"
 msgstr "归档任务意外结束"
 
@@ -1569,9 +1567,6 @@ msgstr "通过已保存的密码进行 SSH 认证。"
 msgid "Provides the system coreutils stat command for local file metadata operations."
 msgstr "为本机文件元数据操作提供系统 coreutils stat 命令。"
 
-msgid "SSH uses the built-in russh client. OpenSSH, sshpass, and timeout are not required on this device."
-msgstr "SSH 由进程内 russh 完成，本机不需要 OpenSSH、sshpass 或 timeout。"
-
 msgid "SFTP is disabled on this device. Enable Subsystem sftp; installing a package will not turn it on."
 msgstr "此设备已关闭 SFTP 子系统。请在 sshd 或 Dropbear 中启用 Subsystem sftp；安装软件包不会打开该子系统。"
 
@@ -1751,9 +1746,6 @@ msgstr "对目录生效"
 msgid "When cleared, only regular files are changed. The selected directory and all subdirectories keep their permissions."
 msgstr "取消勾选后仅修改普通文件，当前目录和所有子目录的权限保持不变。"
 
-msgid "SSH uses the built-in russh client. Remote directories need an sftp subsystem; Harbor prompts to install openssh-sftp-server when it is missing."
-msgstr "SSH 由内置 russh 完成。打开远端目录需要 sftp 子系统；缺失时 Harbor 会提示安装 openssh-sftp-server。"
-
 msgid "Remote command deadlines use in-process timeouts; the system timeout binary is not required."
 msgstr "远端命令时限由进程内超时实现，本机不需要 timeout 命令。"
 
@@ -1772,8 +1764,8 @@ msgstr "同时将壁纸应用于登录页面背景"
 msgid "Show the selected wallpaper behind the sign-in form too."
 msgstr "在登录表单背景中也显示所选壁纸。"
 
-msgid "Custom username"
-msgstr "自定义用户名"
+msgid "Login username"
+msgstr "登录用户名"
 
 msgid "Authenticator app (TOTP)"
 msgstr "验证器应用（TOTP）"
@@ -1790,17 +1782,11 @@ msgstr "无法应用该壁纸"
 msgid "Cannot disable the second factor"
 msgstr "无法关闭两步验证"
 
-msgid "Cannot enable the second factor"
-msgstr "无法开启两步验证"
-
 msgid "Cannot load the wallpaper gallery"
 msgstr "无法加载壁纸库"
 
 msgid "Cannot remove the wallpaper"
 msgstr "无法移除壁纸"
-
-msgid "Cannot start the two-factor setup"
-msgstr "无法启动两步验证设置"
 
 msgid "Change password"
 msgstr "修改密码"
@@ -1994,26 +1980,17 @@ msgstr "两步验证码"
 msgid "Enter your password"
 msgstr "请输入密码"
 
-msgid "Set a custom username. Username and password changes are applied together when you press Save."
-msgstr "设置自定义用户名。用户名和密码的修改会在点击页面底部的“保存”后一起应用。"
+msgid "Used to sign in to the Harbor control panel."
+msgstr "用于登录 Harbor 管理面板"
 
-msgid "Enter your current password to save account changes. Leave the new password fields blank to keep it unchanged."
-msgstr "保存账户修改前请输入当前密码。如不修改密码，请将新密码输入框留空。"
-
-msgid "Enter your current password before starting or disabling two-factor authentication."
-msgstr "启用或关闭两步验证前，请先输入当前密码。"
+msgid "Leave blank to keep unchanged."
+msgstr "无需修改留空。"
 
 msgid "Enter your current password"
 msgstr "请输入当前密码"
 
 msgid "No account changes to save"
 msgstr "没有需要保存的账户修改"
-
-msgid "Account settings saved."
-msgstr "账户设置已保存。"
-
-msgid "Cannot save account settings"
-msgstr "无法保存账户设置"
 
 msgid "Local dependencies"
 msgstr "本机依赖"
@@ -2036,7 +2013,6 @@ msgstr "最大并发通道数"
 msgid "Enter valid SSH connection limits"
 msgstr "请输入有效的 SSH 连接限制"
 
-# Path access settings and Core API messages
 msgid "Path access"
 msgstr "路径访问"
 
@@ -2184,3 +2160,96 @@ msgstr "正在加载…"
 
 msgid "Apache License 2.0"
 msgstr "Apache 许可证 2.0"
+
+msgid "Logs"
+msgstr "日志"
+
+msgid "Filter logs…"
+msgstr "搜索关键词…"
+
+msgid "Auto refresh"
+msgstr "自动刷新"
+
+msgid "History"
+msgstr "历史"
+
+msgid "No logs yet"
+msgstr "暂无日志"
+
+msgid "No matching logs"
+msgstr "无匹配日志"
+
+msgid "Log file is disabled"
+msgstr "未启用日志文件"
+
+msgid "Log levels"
+msgstr "日志级别"
+
+msgid "Clear logs"
+msgstr "清空日志"
+
+msgid "Clear the current and historical log files?"
+msgstr "确定清空当前日志和历史日志吗？"
+
+msgid "Logs cleared"
+msgstr "日志已清空"
+
+msgid "PANIC"
+msgstr "崩溃"
+
+msgid "ERROR"
+msgstr "错误"
+
+msgid "WARN"
+msgstr "警告"
+
+msgid "INFO"
+msgstr "信息"
+
+msgid "DEBUG"
+msgstr "调试"
+
+msgid "Filter"
+msgstr "筛选"
+
+msgid "Scroll to top"
+msgstr "滚动到顶部"
+
+msgid "Scroll to bottom"
+msgstr "滚动到底部"
+
+msgid "Previous match"
+msgstr "上一条"
+
+msgid "Next match"
+msgstr "下一条"
+
+msgid "Log settings"
+msgstr "日志设置"
+
+msgid "Log level"
+msgstr "日志级别"
+
+msgid "Log level to write; Error includes crashes, Debug includes all."
+msgstr "写入日志级别；错误包含崩溃，调试包含全部。"
+
+msgid "Off"
+msgstr "关闭"
+
+msgid "Info"
+msgstr "信息"
+
+msgid "Debug"
+msgstr "调试"
+
+msgid "Max log size (KB)"
+msgstr "日志大小上限（KB）"
+
+msgid "Rotates the active log to .1 when it exceeds this limit (64-65536 KB)."
+msgstr "当前日志超过此大小后自动轮转为 .1 文件（64-65536 KB）。"
+
+msgid "Log file path"
+msgstr "日志文件路径"
+
+msgid "Absolute file or directory path."
+msgstr "填写绝对文件或目录路径。"

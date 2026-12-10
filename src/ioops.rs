@@ -84,12 +84,21 @@ fn reply(body: Value) -> Response {
 }
 
 fn reply_status(status: StatusCode, mut body: Value) -> Response {
-    if body["code"].as_i64().is_some_and(|code| code != 0) {
+    let mut fail_info = None;
+    if let Some(code) = body["code"].as_i64().filter(|code| *code != 0) {
         if let Some(message) = body["message"].as_str() {
+            fail_info = Some(crate::logger::FailInfo {
+                code,
+                message: message.to_string(),
+            });
             body["message"] = Value::String(crate::i18n::translate(message));
         }
     }
-    json_response(status, body)
+    let mut response = json_response(status, body);
+    if let Some(info) = fail_info {
+        response.extensions_mut().insert(info);
+    }
+    response
 }
 
 fn io_error(status: StatusCode, message: &str) -> Response {

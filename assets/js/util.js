@@ -1,4 +1,4 @@
-
+/* Shared frontend utilities, notifications, AJAX and credential verification helpers. */
 (function (HF) {
     HF.file_context = function(owner) {
         owner = owner || HF.state.current || {};
@@ -6,8 +6,6 @@
     };
     HF.file_key = function(item) { return item.device_id ? JSON.stringify([item.device_id, item.device_revision, item.path]) : item.path; };
     HF.file_io = function(item) { return item && item.device_id ? HarborIO.forDevice(item) : HarborIO; };
-    // A remote endpoint is a typed descriptor, never a fake URL intercepted
-    // by the global AJAX function. Local endpoints remain ordinary URLs.
     HF.file_endpoint = function(name, owner) {
         if (!owner || !owner.device_id) return HF.api[name];
         return { remote_file: true, action: name,
@@ -89,7 +87,12 @@
             terminal_idle: 300,
             terminal_ring_kb: 256,
             terminal_replay: 1,
-            terminal_open_cwd: 1
+            terminal_open_cwd: 1,
+            terminal_no_login: 0,
+            log_level: 'info',
+            log_file: '/tmp/harbor_file_pro/harbor-core.log',
+            log_max_kb: 2048,
+            totp_required: false
         },
         current: null,
         current_directory_data: null,
@@ -164,7 +167,6 @@
 
     HF.retry_system_access = function retry_system_access(url, data, res, retry, onDeny) {
         var message = String(res && res.message || '').toLowerCase();
-        // A denial discovered after a mutation is not permission to replay it.
         if (res && res.data && (res.data.partial === true || res.data.outcome_unknown === true || res.data.preflight_safe === false)) return false;
         if (!(res && res.data && res.data.system_access_required) && message.indexOf('system folder access') < 0 && message.indexOf('system folder operations') < 0) return false;
         var candidates = [];
@@ -445,7 +447,6 @@
             var timeoutBox = document.getElementById('fm_system_access_timeout');
             var timeoutEnabled = document.getElementById('fm_system_access_timeout_enabled');
             var timeoutMinutes = document.getElementById('fm_system_access_timeout_minutes');
-            var statusNode = document.getElementById('fm_system_access_status');
             var verifyButton = document.getElementById('fm_system_access_confirm');
             var cancelButton = document.getElementById('fm_system_access_cancel');
             var titleNode = document.getElementById('fm_system_access_title');
@@ -454,39 +455,36 @@
             var busyNodes = [password, totp, timeoutEnabled, timeoutMinutes, verifyButton, cancelButton];
             var finished = false;
             if (typeof dialog._credentialsFinish === 'function') dialog._credentialsFinish(null);
-            function setStatus(message, kind) {
-                statusNode.textContent = message || '';
-                statusNode.classList.toggle('is-error', kind === 'error');
-                statusNode.classList.toggle('is-loading', kind === 'loading');
-                statusNode.setAttribute('aria-busy', kind === 'loading' ? 'true' : 'false');
+            function notifyError(message) {
+                if (message) show_toast(message, 'notice', HF.status_timeout('notice'));
             }
             function setBusy(active) {
                 busyNodes.forEach(function(node) { if (node) node.disabled = active; });
                 if (!active && timeoutEnabled) timeoutMinutes.disabled = timeoutBox.hidden || !timeoutEnabled.checked;
                 verifyButton.textContent = active
                     ? (HF.labels.verifying || HF.tr('Verifying…'))
-                    : HF.tr(options.confirm || 'Verify');
+                    : HF.tr('Confirm');
             }
             function closeDialog() {
                 if (dialog._fmWindow && HF.window_manager) HF.window_manager.close(dialog._fmWindow);
                 else dialog.style.display = 'none';
             }
-            function finish(value) {
+            function finish(value, closing) {
                 if (finished) return;
                 finished = true;
                 dialog._credentialsFinish = null;
                 dialog._systemAccessResolve = null;
+                if (dialog._fmWindow) dialog._fmWindow.on_close = null;
                 setBusy(false);
-                setStatus('', '');
                 password.value = '';
                 totp.value = '';
-                closeDialog();
+                if (!closing) closeDialog();
                 resolve(value);
             }
             function fail(error) {
                 var message = error && error.message || HF.labels.operation_failed || HF.tr('That did not work');
                 setBusy(false);
-                setStatus(message, 'error');
+                notifyError(message);
                 password.focus();
             }
             dialog._credentialsFinish = finish;
@@ -494,12 +492,8 @@
             titleNode.textContent = HF.tr(options.title || 'Security verification');
             messageNode.textContent = options.message ? HF.tr(options.message) : '';
             messageNode.style.display = options.message ? '' : 'none';
-            totpRow.hidden = options.totp === false;
-            if (totpLabel) {
-                totpLabel.textContent = HF.tr(options.totp === true
-                    ? 'Authenticator code'
-                    : 'Two-factor code, if enabled');
-            }
+            totpRow.hidden = options.totp !== true;
+            if (totpLabel) totpLabel.textContent = HF.tr('Authenticator code');
             var passwordLabel = dialog.querySelector('label[for="fm_system_access_password"]');
             if (passwordLabel) passwordLabel.textContent = HF.tr('Password');
             if (timeoutBox) {
@@ -524,19 +518,19 @@
                 if (verifyButton.disabled) return;
                 var creds = { password: password.value, totp_code: totp.value };
                 if (!creds.password) {
-                    setStatus(HF.tr('Enter your current password'), 'error');
+                    notifyError(HF.tr('Enter your current password'));
                     password.focus();
                     return;
                 }
                 if (options.totp === true && !String(creds.totp_code || '').trim()) {
-                    setStatus(HF.tr('Enter the six-digit code'), 'error');
+                    notifyError(HF.tr('Enter the six-digit code'));
                     totp.focus();
                     return;
                 }
                 if (options.extra === 'timeout') {
                     var minutes = Number(timeoutMinutes.value);
                     if (timeoutEnabled.checked && (!Number.isInteger(minutes) || minutes < 1 || minutes > 10080)) {
-                        setStatus(HF.tr('Enter a timeout from 1 to 10080 minutes.'), 'error');
+                        notifyError(HF.tr('Enter a timeout from 1 to 10080 minutes.'));
                         return;
                     }
                     creds.timeout_enabled = timeoutEnabled.checked;
@@ -547,15 +541,55 @@
                     return;
                 }
                 setBusy(true);
-                setStatus(HF.labels.verifying || HF.tr('Verifying…'), 'loading');
                 Promise.resolve()
                     .then(function() { return options.verify(creds); })
                     .then(function() { finish(creds); }, fail);
             };
             setBusy(false);
-            setStatus('', '');
             HF.open_modal('fm_system_access_dialog');
+            if (dialog._fmWindow) dialog._fmWindow.on_close = function() { finish(null, true); };
             password.focus();
+        });
+    };
+
+    HF.post_verified = function post_verified(options) {
+        options = options || {};
+        var fallback = options.fallback_error || HF.labels.operation_failed || HF.tr('That did not work');
+        return HF.prompt_credentials({
+            title: options.title || 'Security verification',
+            message: options.message || 'Enter your password before saving.',
+            totp: options.totp,
+            verify: function(creds) {
+                var payload = Object.assign({}, options.data || {}, {
+                    current_password: creds.password,
+                    totp_code: creds.totp_code
+                });
+                return new Promise(function(ok, fail) {
+                    HF.Util.ajax({
+                        url: options.url,
+                        type: 'POST',
+                        data: payload,
+                        dataType: 'json',
+                        success: function(res) {
+                            if (!res || res.code !== 0) {
+                                fail(new Error((res && res.message) || fallback));
+                                return;
+                            }
+                            if (options.on_success) options.on_success(res.data || {}, res);
+                            if (options.success_message) {
+                                var text = window.HARBOR_T ? window.HARBOR_T(options.success_message) : options.success_message;
+                                if (HF.notify) HF.notify(text, 'success');
+                                else if (HF.set_status) HF.set_status(text, 'success');
+                            }
+                            ok(res);
+                        },
+                        error: function(xhr) {
+                            var response = HF.response_json ? HF.response_json(xhr) : null;
+                            fail(new Error((response && response.message) || fallback));
+                        }
+                    });
+                });
+            }
         });
     };
 

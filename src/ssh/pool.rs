@@ -8,6 +8,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
+use tokio::time::timeout;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const TERMINAL_LEASE_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub struct Live {
     pub handle: AsyncMutex<Handle<ClientHandler>>,
@@ -124,22 +128,30 @@ pub async fn session(target: &Target) -> Result<Arc<Live>, String> {
                 .await
                 .map_err(|_| "SSH connection cancelled".to_string())?;
         }
-        let (tx, _rx) = broadcast::channel(1);
+        let (tx, mut rx) = broadcast::channel(1);
         pool.pending.insert(key.clone(), tx.clone());
         drop(pool);
-        let result = connect_live(target).await;
-        let mut pool = pool_state().lock().await;
-        pool.pending.remove(&key);
-        if let Ok(live) = &result {
-            pool.live.insert(key.clone(), Arc::clone(live));
-        }
-        let _ = tx.send(result.clone());
-        return result;
+        let connect_target = target.clone();
+        tokio::spawn(async move {
+            let result = connect_live(&connect_target).await;
+            let mut pool = pool_state().lock().await;
+            pool.pending.remove(&key);
+            if let Ok(live) = &result {
+                pool.live.insert(key, Arc::clone(live));
+            }
+            let _ = tx.send(result);
+        });
+        return rx
+            .recv()
+            .await
+            .map_err(|_| "SSH connection cancelled".to_string())?;
     }
 }
 
 async fn connect_live(target: &Target) -> Result<Arc<Live>, String> {
-    let handle = auth::connect_authenticated(target).await?;
+    let handle = timeout(CONNECT_TIMEOUT, auth::connect_authenticated(target))
+        .await
+        .map_err(|_| "Timed out connecting to remote SSH host".to_string())??;
     let max = target.max_sessions.clamp(1, 16);
     let (exec, term) = if max == 1 {
         let shared = Arc::new(Semaphore::new(1));
@@ -191,23 +203,51 @@ impl ChannelGuard {
 }
 
 pub async fn lease(target: &Target) -> Result<ChannelGuard, String> {
-    lease_from(target, false).await
+    let live = session(target).await?;
+    let permit = live
+        .exec
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| "SSH session closed".to_string())?;
+    Ok(ChannelGuard {
+        live,
+        _permit: permit,
+    })
+}
+
+pub async fn has_terminal_slot(target: &Target) -> bool {
+    let key = pool_key(target);
+    let pool = pool_state().lock().await;
+    let Some(live) = pool.live.get(&key) else {
+        return true;
+    };
+    if live.is_closed() || live.idle_expired() {
+        return true;
+    }
+    live.term.available_permits() > 0
+        || (!Arc::ptr_eq(&live.exec, &live.term) && live.exec.available_permits() > 1)
 }
 
 pub async fn lease_terminal(target: &Target) -> Result<ChannelGuard, String> {
-    lease_from(target, true).await
-}
-
-async fn lease_from(target: &Target, terminal: bool) -> Result<ChannelGuard, String> {
     let live = session(target).await?;
-    let sem = if terminal {
-        Arc::clone(&live.term)
-    } else {
-        Arc::clone(&live.exec)
-    };
-    let permit = sem
-        .acquire_owned()
+    if let Ok(permit) = live.term.clone().try_acquire_owned() {
+        return Ok(ChannelGuard {
+            live,
+            _permit: permit,
+        });
+    }
+    if !Arc::ptr_eq(&live.exec, &live.term) && live.exec.available_permits() > 1 {
+        if let Ok(permit) = live.exec.clone().try_acquire_owned() {
+            return Ok(ChannelGuard {
+                live,
+                _permit: permit,
+            });
+        }
+    }
+    let permit = timeout(TERMINAL_LEASE_TIMEOUT, live.term.clone().acquire_owned())
         .await
+        .map_err(|_| "Remote terminal session is busy".to_string())?
         .map_err(|_| "SSH session closed".to_string())?;
     Ok(ChannelGuard {
         live,

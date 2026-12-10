@@ -79,39 +79,15 @@
         if (mode === 'allowlist') payload.roots = JSON.stringify(roots);
         if (mode === 'denylist') payload.excluded_roots = JSON.stringify(excluded);
         button.disabled = true;
-        HF.prompt_credentials({
-            title: 'Security verification',
-            message: 'Enter your password before saving.',
+        HF.post_verified({
+            url: HF.api.save_root_policy,
+            data: payload,
             totp: !!(HF.root_policy_state && HF.root_policy_state.totp_required),
-            confirm: 'Save',
-            verify: function (creds) {
-                payload.current_password = creds.password;
-                payload.totp_code = creds.totp_code;
-                return new Promise(function (ok, fail) {
-                    HF.Util.ajax({
-                        url: HF.api.save_root_policy,
-                        type: 'POST',
-                        data: payload,
-                        dataType: 'json',
-                        success: function (res) {
-                            if (!res || res.code !== 0) {
-                                fail(new Error((res && res.message) || 'Cannot save path policy'));
-                                return;
-                            }
-                            render(res.data || {});
-                            showMessage('', false);
-                            var successText = HF.labels.settings_saved || 'Settings saved';
-                            var translatedSuccess = window.HARBOR_T ? window.HARBOR_T(successText) : successText;
-                            if (HF.notify) HF.notify(translatedSuccess, 'success');
-                            else if (HF.set_status) HF.set_status(translatedSuccess, 'success');
-                            ok(res);
-                        },
-                        error: function (xhr) {
-                            var response = HF.response_json ? HF.response_json(xhr) : null;
-                            fail(new Error((response && response.message) || 'Cannot save path policy'));
-                        }
-                    });
-                });
+            fallback_error: 'Cannot save path policy',
+            success_message: HF.labels.settings_saved || 'Settings saved',
+            on_success: function (data) {
+                render(data);
+                showMessage('', false);
             }
         }).then(function () {
             button.disabled = false;

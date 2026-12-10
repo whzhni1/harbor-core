@@ -1,3 +1,5 @@
+//! Remote device RPC, file mutation, archive and package installation helpers.
+
 use crate::params::Params;
 use crate::paths::{join_path, normalize_path, parent_path, path_name, valid_component};
 use crate::remote::{authenticated_target, checked_device, shell_quote, Device, RemoteError};
@@ -433,8 +435,6 @@ pub(crate) fn listing_json(
         })
         .collect();
     for script in crate::ssh::chunk_script(&blocks) {
-        // Thumbnail availability is optional; a failed cache probe must not
-        // make the directory itself unreadable.
         let script = format!("{}\n{}", thumbnail_cache_read_guard(target), script);
         if let Ok(raw) = crate::remote::run(target, &script, Some(20)) {
             for index in String::from_utf8_lossy(&raw)
@@ -475,8 +475,6 @@ fn read_text(target: &crate::ssh::Target, data: &Value) -> RResult<Value> {
     }))
 }
 
-/// Build a one-shot upload whose temporary name is independent of the user
-/// filename. The complete byte count is checked before atomic publication.
 fn text_write_script(path: &str, size: usize, mode: Option<&str>, nonce: &str) -> RResult<String> {
     let parent = parent_path(path).ok_or_else(|| RemoteError::new("Invalid path"))?;
     let stage = join_path(&parent, &format!(".harbor-editor-{nonce}"));
@@ -507,9 +505,6 @@ mv -fT -- "$stage/data" "$dest"
     ))
 }
 
-/// Drain diagnostics while writing, enforce a bounded deadline and never
-/// replay a mutation whose SSH result was lost. `expected` is also enforced
-/// by the remote script, so an interrupted upload cannot publish a prefix.
 fn drive_text_writer(
     mut child: crate::ssh::ByteStream,
     bytes: Vec<u8>,
@@ -613,8 +608,6 @@ fn create_file(target: &crate::ssh::Target, data: &Value) -> RResult<String> {
     let path = check_path(&operation_path(data)?)?;
     let parent = parent_path(&path).ok_or_else(|| RemoteError::new("Invalid path"))?;
     let name = check_name(&path_name(&path))?;
-    // `set -C` prevents clobbering a file or symlink created after the check.
-    // Do not proceed in a different cwd if `cd` fails.
     let script = format!(
         "set -e\ncd {}\n[ ! -e {name} ] && [ ! -L {name} ] || exit 45\nset -C\n: > {name}",
         shell_quote(&parent),
@@ -1065,7 +1058,6 @@ fn plan_archive_job(action: &str, data: &Value) -> RResult<ArchiveJob> {
             crate::api::archops::parse_archive_members(members_raw).map_err(RemoteError::new)?;
         let kind = crate::api::archops::archive_kind_for_path(&path)
             .ok_or_else(|| RemoteError::new("Unsupported archive format"))?;
-        // A private, unguessable directory avoids a shared selection-file race.
         let selection_dir = format!("/tmp/harbor-archive-{}", crate::uci::random_hex(16));
         let selection_file = format!("{selection_dir}/members");
         let plan = crate::api::archops::archive_extract_plan(
@@ -1222,9 +1214,6 @@ fn authorize_remote_paths(
     Ok(resolved)
 }
 
-// Enumerate the complete tree before any recursive mutation or archive read.
-// `find` does not follow directory symlinks. Reject incomplete, non-UTF8,
-// oversized or unrelated results rather than silently skipping descendants.
 fn remote_tree_paths(target: &crate::ssh::Target, sources: &[String]) -> RResult<Vec<String>> {
     if sources.is_empty() || sources.len() > 4096 {
         return Err(RemoteError::new("Invalid selection"));
@@ -1378,8 +1367,6 @@ fn execute_archive_job(
                 if existing != "file" && existing != "none" { return Err(RemoteError::new("Cannot inspect archive target")); }
                 Ok(existing)
             })().map_err(crate::remote::safe_preflight)?;
-            // Past this boundary even a known nonzero exit may have changed
-            // the filesystem; report partial/unknown and never auto-replay.
             crate::remote::run_mutating_once(
                 target,
                 &format!("mkdir -p -- {}", shell_quote(&target_dir)),
@@ -1414,8 +1401,6 @@ fn execute_archive_job(
                 let archive_members = remote_archive_members(target, &path, kind)?;
                 let selected = crate::api::archops::archive_selection_paths(&archive_members, members.as_deref()).map_err(RemoteError::new)?;
                 let execution_members = crate::api::archops::archive_selection_arguments(&archive_members, members.as_deref()).map_err(RemoteError::new)?;
-                // Authorize every effective and legacy name, even for selections:
-                // remote tar variants disagree on extension semantics.
                 let all_paths = crate::api::archops::archive_selection_paths(&archive_members, None).map_err(RemoteError::new)?;
                 let mut destinations: Vec<String> = all_paths.iter().map(|name| join_path(&target_dir, name)).collect();
                 destinations.push(target_dir.clone());
@@ -1458,7 +1443,6 @@ fn run_archive_logged(
     input: Option<String>,
     dir: &std::path::Path,
 ) -> RResult<()> {
-    // The argv builder sends scripts as a single SSH command, not a shell pipe.
     if crate::ssh::script_exec_len(script) > crate::ssh::SCRIPT_EXEC_LIMIT {
         return Err(RemoteError::new("Archive command is too large"));
     }
@@ -1753,48 +1737,46 @@ pub fn install_packages(
     crate::remote::ensure_trusted(st, device)?;
     let target = authenticated_target(st, device);
     let script = remote_install_script(packages)?;
+    let installer = crate::remote::detected_installer(&target);
     let label = packages.join(" ");
     let log_label = label.clone();
-    let task_id = crate::remote::spawn_task(
-        st,
-        json!({
-            "operation": "package_install",
-            "device": device.id,
-            "device_id": device.id,
-            "packages": packages,
-            "package_name": label.clone(),
-            "package_type": "repository",
-            "path": label.clone(),
-        }),
-        move |dir| {
-            // A disconnect can occur after the package manager has changed
-            // the system. Report unknown instead of replaying the mutation.
-            let header = format!("Installing {log_label}...\n");
-            let _ = std::fs::write(dir.join("log"), &header);
-            let result = crate::remote::run_mutating_once_logged(
-                &target,
-                &script,
-                Some(1800),
-                &dir.join("log"),
-            );
-            crate::remote::invalidate_tool_info(&target);
-            result?;
-            let _ = std::fs::write(dir.join("progress"), "1 1 complete");
-            Ok(())
-        },
-    )?;
-    Ok(json!({
+    let mut state = json!({
+        "operation": "package_install",
+        "device": device.id,
+        "device_id": device.id,
+        "packages": packages,
+        "package_name": label.clone(),
+        "package_type": "repository",
+        "path": label.clone(),
+    });
+    if let Some(name) = &installer {
+        state["installer"] = json!(name);
+    }
+    let task_id = crate::remote::spawn_task(st, state, move |dir| {
+        let log = dir.join("log");
+        let header = format!("Installing {log_label}...\n");
+        let _ = std::fs::write(&log, &header);
+        let result = crate::remote::run_mutating_once_logged(&target, &script, Some(1800), &log);
+        crate::remote::invalidate_tool_info(&target);
+        result?;
+        let _ = std::fs::write(dir.join("progress"), "1 1 complete");
+        Ok(())
+    })?;
+    let mut response = json!({
         "task_id": task_id,
         "done": false,
         "packages": packages,
         "package_name": label,
         "package_type": "repository",
         "path": label,
-    }))
+    });
+    if let Some(name) = installer {
+        response["installer"] = json!(name);
+    }
+    Ok(response)
 }
 
 fn thumbnail_cache_dir(target: &crate::ssh::Target) -> String {
-    // A private per-remote-user cache avoids cross-account collisions in /tmp.
     let owner = hex::encode(crate::auth::sha256_bytes(target.username.as_bytes()));
     format!("/tmp/harbor-thumbs-{}", &owner[..16])
 }
@@ -2759,7 +2741,6 @@ mod tests {
             checked_rpc_task_status(&st, &"f".repeat(32), "thumbnail", "device-a").unwrap();
         assert_eq!(missing["state"], json!("unknown"));
         assert_eq!(missing["success"], json!(false));
-        // Task workers may still be writing briefly; let them finish before cleanup.
         for _ in 0..100 {
             if crate::remote::task_status(&st, &id).unwrap()["done"] == json!(true) {
                 break;

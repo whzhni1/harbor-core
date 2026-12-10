@@ -20,18 +20,16 @@ const MAX_SESSIONS: usize = 16;
 const INITIAL_OUTPUT_CAP: usize = 64 * 1024;
 const REAPER_TICK: Duration = Duration::from_secs(30);
 
-enum SpawnSpec {
-    Local {
-        cwd: Option<String>,
-        prefill: Option<String>,
-    },
-    Remote {
-        target: crate::ssh::Target,
-        cols: u16,
-        rows: u16,
-        cwd: Option<String>,
-        prefill: Option<String>,
-    },
+enum SpawnKind {
+    Local,
+    Remote(crate::ssh::Target),
+}
+
+struct SpawnSpec {
+    kind: SpawnKind,
+    cwd: Option<String>,
+    prefill: Option<String>,
+    no_login: bool,
 }
 
 #[derive(Deserialize)]
@@ -88,6 +86,7 @@ enum SessionIo {
 
 pub struct Session {
     io: SessionIo,
+    device_id: Option<String>,
     shared: Arc<Mutex<Shared>>,
 }
 
@@ -242,83 +241,35 @@ fn ensure_reaper(registry: &Arc<Registry>, st: Arc<AppState>) {
     });
 }
 
-fn attach_session(
-    registry: &Arc<Registry>,
-    id: &str,
-    spec: SpawnSpec,
-    cols: u16,
-    rows: u16,
-    ring_cap: usize,
-    idle_secs: u64,
-) -> Result<Arc<Session>, String> {
-    let mut sessions = guard(&registry.sessions);
-    if let Some(session) = sessions.get(id) {
-        let exited = guard(&session.shared).exited;
-        if !exited {
-            return Ok(Arc::clone(session));
-        }
-        sessions.remove(id);
+fn evict_detached_remote(registry: &Arc<Registry>, device_id: &str) {
+    let evicted = {
+        let mut sessions = guard(&registry.sessions);
+        let victim = sessions
+            .iter()
+            .filter(|(_, session)| session.device_id.as_deref() == Some(device_id))
+            .filter_map(|(id, session)| {
+                let shared = guard(&session.shared);
+                if shared.attached == 0 {
+                    Some((id.clone(), shared.detached_at))
+                } else {
+                    None
+                }
+            })
+            .min_by_key(|(_, at)| *at)
+            .map(|(id, _)| id);
+        victim.and_then(|id| sessions.remove(&id))
+    };
+    if let Some(session) = evicted {
+        session.kill();
     }
-    if sessions.len() >= MAX_SESSIONS {
-        drop(sessions);
-        reap_registry(registry, idle_secs);
-        sessions = guard(&registry.sessions);
-        if sessions.len() >= MAX_SESSIONS {
-            return Err("Too many terminal sessions".to_string());
-        }
-    }
-    let session = spawn_session(registry, id, spec, cols, rows, ring_cap)?;
-    sessions.insert(id.to_string(), Arc::clone(&session));
-    Ok(session)
 }
 
-fn spawn_session(
-    registry: &Arc<Registry>,
-    id: &str,
-    spec: SpawnSpec,
+fn spawn_local_io(
+    cwd: Option<&str>,
+    no_login: bool,
     cols: u16,
     rows: u16,
-    ring_cap: usize,
-) -> Result<Arc<Session>, String> {
-    let startup_pending = match &spec {
-        SpawnSpec::Local { prefill, .. } | SpawnSpec::Remote { prefill, .. } => prefill.is_some(),
-    };
-    let shared = Arc::new(Mutex::new(Shared {
-        ring: VecDeque::new(),
-        initial_output: VecDeque::new(),
-        initial_attached: false,
-        subscribers: Vec::new(),
-        attached: 0,
-        detached_at: Some(Instant::now()),
-        startup_ready: !startup_pending,
-        auth_prompt: false,
-        exited: false,
-    }));
-    let weak = Arc::downgrade(registry);
-    let thread_id = id.to_string();
-    if let SpawnSpec::Remote {
-        target,
-        cols,
-        rows,
-        cwd,
-        prefill,
-    } = spec
-    {
-        let (pty, needs_inject) = crate::ssh::open_pty_login(&target, cols, rows, cwd.as_deref())?;
-        let reader = pty
-            .output
-            .try_clone()
-            .map_err(|error| format!("PTY reader error: {error}"))?;
-        let session = Arc::new(Session {
-            io: SessionIo::Remote(pty),
-            shared: Arc::clone(&shared),
-        });
-        start_terminal_input(&session, cwd, needs_inject, prefill);
-        std::thread::spawn(move || {
-            reader_loop(thread_id, weak, Box::new(reader), shared, ring_cap)
-        });
-        return Ok(session);
-    }
+) -> Result<(SessionIo, Box<dyn Read + Send>, bool), String> {
     let pair = native_pty_system()
         .openpty(PtySize {
             rows,
@@ -327,10 +278,7 @@ fn spawn_session(
             pixel_height: 0,
         })
         .map_err(|error| format!("PTY error: {error}"))?;
-    let SpawnSpec::Local { cwd, prefill } = spec else {
-        return Err("Terminal session kind mismatch".to_string());
-    };
-    let (builder, needs_inject) = build_command(cwd.as_deref())?;
+    let (builder, needs_inject) = build_command(cwd, no_login)?;
     let child = pair
         .slave
         .spawn_command(builder)
@@ -344,15 +292,109 @@ fn spawn_session(
         .master
         .try_clone_reader()
         .map_err(|error| format!("PTY reader error: {error}"))?;
+    let io = SessionIo::Local {
+        master: Mutex::new(pair.master),
+        writer: Mutex::new(writer),
+        child: Mutex::new(child),
+    };
+    Ok((io, reader, needs_inject))
+}
+
+async fn attach_session(
+    registry: &Arc<Registry>,
+    id: &str,
+    spec: SpawnSpec,
+    cols: u16,
+    rows: u16,
+    ring_cap: usize,
+    idle_secs: u64,
+) -> Result<Arc<Session>, String> {
+    let need_reap = {
+        let mut sessions = guard(&registry.sessions);
+        if let Some(session) = sessions.get(id) {
+            if !guard(&session.shared).exited {
+                return Ok(Arc::clone(session));
+            }
+            sessions.remove(id);
+        }
+        sessions.len() >= MAX_SESSIONS
+    };
+    if need_reap {
+        reap_registry(registry, idle_secs);
+        if guard(&registry.sessions).len() >= MAX_SESSIONS {
+            return Err("Too many terminal sessions".to_string());
+        }
+    }
+    if let SpawnKind::Remote(target) = &spec.kind {
+        if !crate::ssh::has_terminal_slot(target).await {
+            evict_detached_remote(registry, &target.id);
+        }
+    }
+    let session = spawn_session(registry, id, spec, cols, rows, ring_cap).await?;
+    let duplicate = {
+        let mut sessions = guard(&registry.sessions);
+        match sessions.get(id) {
+            Some(existing) if !guard(&existing.shared).exited => Some(Arc::clone(existing)),
+            _ => {
+                sessions.insert(id.to_string(), Arc::clone(&session));
+                None
+            }
+        }
+    };
+    if let Some(existing) = duplicate {
+        session.kill();
+        return Ok(existing);
+    }
+    Ok(session)
+}
+
+async fn spawn_session(
+    registry: &Arc<Registry>,
+    id: &str,
+    spec: SpawnSpec,
+    cols: u16,
+    rows: u16,
+    ring_cap: usize,
+) -> Result<Arc<Session>, String> {
+    let startup_pending = spec.prefill.is_some();
+    let shared = Arc::new(Mutex::new(Shared {
+        ring: VecDeque::new(),
+        initial_output: VecDeque::new(),
+        initial_attached: false,
+        subscribers: Vec::new(),
+        attached: 0,
+        detached_at: Some(Instant::now()),
+        startup_ready: !startup_pending,
+        auth_prompt: false,
+        exited: false,
+    }));
+    let weak = Arc::downgrade(registry);
+    let thread_id = id.to_string();
+    let (io, device_id, reader, needs_inject) = match spec.kind {
+        SpawnKind::Remote(target) => {
+            let dev = target.id.clone();
+            let cwd = spec.cwd.as_deref();
+            let (pty, needs_inject) =
+                crate::ssh::open_pty_async(&target, cols, rows, !spec.no_login, cwd).await?;
+            let reader = pty
+                .output
+                .try_clone()
+                .map_err(|error| format!("PTY reader error: {error}"))?;
+            let boxed: Box<dyn Read + Send> = Box::new(reader);
+            (SessionIo::Remote(pty), Some(dev), boxed, needs_inject)
+        }
+        SpawnKind::Local => {
+            let (io, reader, needs_inject) =
+                spawn_local_io(spec.cwd.as_deref(), spec.no_login, cols, rows)?;
+            (io, None, reader, needs_inject)
+        }
+    };
     let session = Arc::new(Session {
-        io: SessionIo::Local {
-            master: Mutex::new(pair.master),
-            writer: Mutex::new(writer),
-            child: Mutex::new(child),
-        },
+        io,
+        device_id,
         shared: Arc::clone(&shared),
     });
-    start_terminal_input(&session, cwd, needs_inject, prefill);
+    start_terminal_input(&session, spec.cwd, needs_inject, spec.prefill);
     std::thread::spawn(move || reader_loop(thread_id, weak, reader, shared, ring_cap));
     Ok(session)
 }
@@ -504,20 +546,31 @@ fn strip_ansi(text: &str) -> String {
                 Some('[') => {
                     chars.next();
                     for next in chars.by_ref() {
-                        if next.is_ascii_alphabetic() {
+                        if ('@'..='~').contains(&next) {
                             break;
                         }
                     }
                 }
                 Some(']') => {
                     chars.next();
-                    for next in chars.by_ref() {
+                    while let Some(next) = chars.next() {
                         if next == '\u{7}' {
+                            break;
+                        }
+                        if next == '\u{1b}' && chars.peek() == Some(&'\\') {
+                            chars.next();
                             break;
                         }
                     }
                 }
-                _ => {}
+                Some('(' | ')' | '*' | '+') => {
+                    chars.next();
+                    chars.next();
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
             }
             continue;
         }
@@ -526,27 +579,28 @@ fn strip_ansi(text: &str) -> String {
     out
 }
 
-fn looks_like_auth_prompt(text: &str) -> bool {
+fn last_visible_line(text: &str) -> String {
     let cleaned = strip_ansi(text);
     let line = cleaned
         .lines()
         .rev()
         .find(|entry| !entry.trim().is_empty())
-        .unwrap_or("")
+        .unwrap_or("");
+    line.rsplit('\r')
+        .find(|segment| !segment.trim().is_empty())
+        .unwrap_or(line)
         .trim_end()
-        .to_ascii_lowercase();
+        .to_string()
+}
+
+fn looks_like_auth_prompt(text: &str) -> bool {
+    let line = last_visible_line(text).to_ascii_lowercase();
     line.ends_with(':')
         && (line.contains("login") || line.contains("username") || line.contains("password"))
 }
 
 fn looks_like_shell_prompt(text: &str) -> bool {
-    let cleaned = strip_ansi(text);
-    let line = cleaned
-        .lines()
-        .rev()
-        .find(|entry| !entry.trim().is_empty())
-        .unwrap_or("")
-        .trim_end();
+    let line = last_visible_line(text);
     if line.is_empty() {
         return false;
     }
@@ -645,8 +699,9 @@ fn login_shell() -> CommandBuilder {
     command
 }
 
-fn build_command(cwd: Option<&str>) -> Result<(CommandBuilder, bool), String> {
-    let use_login = unsafe { libc::geteuid() } == 0 && std::path::Path::new("/bin/login").exists();
+fn build_command(cwd: Option<&str>, no_login: bool) -> Result<(CommandBuilder, bool), String> {
+    let use_login =
+        !no_login && unsafe { libc::geteuid() } == 0 && std::path::Path::new("/bin/login").exists();
     let mut builder = if use_login {
         CommandBuilder::new("/bin/login")
     } else {
@@ -663,6 +718,7 @@ fn build_command(cwd: Option<&str>) -> Result<(CommandBuilder, bool), String> {
             needs_inject = true;
         } else {
             builder.cwd(path);
+            builder.env("PWD", path);
         }
     }
     Ok((builder, needs_inject))
@@ -716,44 +772,49 @@ pub async fn ws_endpoint(
     } else {
         0
     };
-    let spec = match device {
-        Some(device_id) => {
-            let prefill = file_path
-                .as_deref()
-                .and_then(|file| terminal_file_prefill(file, start_cwd.as_deref()));
-            match remote_target(&st, device_id) {
-                Ok(target) => SpawnSpec::Remote {
-                    target,
-                    cols,
-                    rows,
-                    cwd: start_cwd,
-                    prefill,
-                },
-                Err(message) => {
-                    return fail_status(StatusCode::SERVICE_UNAVAILABLE, 1, &message, Value::Null)
-                }
+    let kind = match device {
+        Some(device_id) => match remote_target(&st, device_id) {
+            Ok(target) => SpawnKind::Remote(target),
+            Err(message) => {
+                return fail_status(StatusCode::SERVICE_UNAVAILABLE, 1, &message, Value::Null)
             }
-        }
-        None => {
-            let cwd = start_cwd.filter(|path| std::path::Path::new(path).is_dir());
-            let prefill = file_path
-                .as_deref()
-                .and_then(|file| terminal_file_prefill(file, cwd.as_deref()));
-            SpawnSpec::Local { cwd, prefill }
-        }
+        },
+        None => SpawnKind::Local,
     };
-    let session = match attach_session(&st.terminal, id, spec, cols, rows, ring_cap, idle) {
+    let cwd = if device.is_some() {
+        start_cwd
+    } else {
+        start_cwd.filter(|path| std::path::Path::new(path).is_dir())
+    };
+    let prefill = file_path
+        .as_deref()
+        .and_then(|file| terminal_file_prefill(file, cwd.as_deref()));
+    let no_login = prefs.terminal_no_login == 1;
+    let spec = SpawnSpec {
+        kind,
+        cwd,
+        prefill,
+        no_login,
+    };
+    let target_label = match device {
+        Some(device_id) => format!("remote:{}", crate::logger::safe_token(device_id)),
+        None => "local".to_string(),
+    };
+    let session = match attach_session(&st.terminal, id, spec, cols, rows, ring_cap, idle).await {
         Ok(session) => session,
         Err(message) => {
             return fail_status(StatusCode::SERVICE_UNAVAILABLE, 1, &message, Value::Null)
         }
     };
+    let sid = id.to_string();
+    let msg = format!("terminal connected session={sid} target={target_label} no_login={no_login}");
+    crate::log_info!("{msg}");
     ensure_reaper(&st.terminal, Arc::clone(&st));
-    ws.on_upgrade(move |socket| ws_loop(session, socket, ping))
+    ws.on_upgrade(move |socket| ws_loop(session, socket, ping, sid))
         .into_response()
 }
 
-async fn ws_loop(session: Arc<Session>, socket: WebSocket, ping_secs: u64) {
+async fn ws_loop(session: Arc<Session>, socket: WebSocket, ping_secs: u64, sid: String) {
     let (mut socket_tx, mut socket_rx) = socket.split();
     let (out_tx, mut out_rx) = unbounded_channel::<StreamMsg>();
     let (replay, exited, startup_ready, auth_prompt) = {
@@ -878,6 +939,7 @@ async fn ws_loop(session: Arc<Session>, socket: WebSocket, ping_secs: u64) {
         }
     }
     session.detach(&out_tx);
+    crate::log_info!("terminal disconnected session={sid}");
 }
 
 #[cfg(test)]
@@ -937,9 +999,22 @@ mod tests {
         assert!(!valid_session_id("../../../etc"));
     }
 
+    fn assert_login_shell_builder(builder: &CommandBuilder) {
+        let program = builder.get_argv()[0].to_string_lossy().to_string();
+        assert!(program.ends_with("sh") || program.ends_with("bash") || program.ends_with("zsh"));
+        assert_eq!(
+            builder
+                .get_argv()
+                .get(1)
+                .map(|a| a.to_string_lossy().to_string())
+                .as_deref(),
+            Some("-l")
+        );
+    }
+
     #[test]
     fn local_command_prefers_login_shell() {
-        let (builder, inject) = build_command(None).unwrap();
+        let (builder, inject) = build_command(None, false).unwrap();
         assert!(!inject);
         assert_eq!(
             builder.get_env("TERM"),
@@ -948,23 +1023,24 @@ mod tests {
         let program = builder.get_argv()[0].to_string_lossy().to_string();
         if unsafe { libc::geteuid() } == 0 && std::path::Path::new("/bin/login").exists() {
             assert_eq!(program, "/bin/login");
-            let (_, with_cwd) = build_command(Some("/tmp")).unwrap();
+            let (_, with_cwd) = build_command(Some("/tmp"), false).unwrap();
             assert!(with_cwd);
         } else {
-            assert!(
-                program.ends_with("sh") || program.ends_with("bash") || program.ends_with("zsh")
-            );
-            assert_eq!(
-                builder
-                    .get_argv()
-                    .get(1)
-                    .map(|a| a.to_string_lossy().to_string())
-                    .as_deref(),
-                Some("-l")
-            );
-            let (_, with_cwd) = build_command(Some("/tmp")).unwrap();
+            assert_login_shell_builder(&builder);
+            let (cwd_builder, with_cwd) = build_command(Some("/tmp"), false).unwrap();
             assert!(!with_cwd);
+            let expected = Some(std::ffi::OsStr::new("/tmp"));
+            assert_eq!(cwd_builder.get_env("PWD"), expected);
         }
+    }
+
+    #[test]
+    fn local_command_skips_login_when_no_login_enabled() {
+        let (builder, inject) = build_command(Some("/tmp"), true).unwrap();
+        assert!(!inject);
+        assert_login_shell_builder(&builder);
+        let expected = Some(std::ffi::OsStr::new("/tmp"));
+        assert_eq!(builder.get_env("PWD"), expected);
     }
 
     #[test]
@@ -1011,5 +1087,12 @@ mod tests {
             "\u{1b}[1;32mroot@host\u{1b}[0m:\u{1b}[1;34m~\u{1b}[0m# "
         ));
         assert!(looks_like_shell_prompt("user@host:~$"));
+        assert!(looks_like_shell_prompt(
+            "\u{1b}]0;host: /tmp\u{1b}\\user:/tmp$ "
+        ));
+        assert!(looks_like_shell_prompt(
+            "\u{1b}[1m%\u{1b}[m \r\u{1b}(Buser:/tmp% "
+        ));
+        assert!(!looks_like_shell_prompt("starting\u{1b}>"));
     }
 }

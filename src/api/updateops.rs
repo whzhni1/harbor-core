@@ -56,13 +56,8 @@ fn script_is_executable() -> bool {
     metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
 }
 
-/// Run the fixed script with a fixed argv vector, no shell, bounded stdout,
-/// discarded stderr, a timeout, and kill-on-drop. Caller-supplied values are
-/// passed as individual argv entries only after enum/identifier validation.
 fn kill_child_group(child: &tokio::process::Child) {
     if let Some(pid) = child.id() {
-        // SAFETY: pid is the direct child PID; it was placed in its own process
-        // group so a negative pid targets only this updater invocation tree.
         unsafe {
             libc::kill(-(pid as i32), libc::SIGKILL);
         }
@@ -283,8 +278,6 @@ pub async fn api_start(ctx: &Ctx) -> Response {
         );
     }
 
-    // Only acknowledge the generated ID after the script confirms persistence.
-    // The script owns the authoritative check and worker lifecycle.
     let id = format!("hc-{}", crate::uci::random_hex(12));
     let result = run_script(&launch_args(&id, mirror), START_TIMEOUT).await;
     if let Ok(output) = &result {
@@ -304,8 +297,6 @@ pub async fn api_start(ctx: &Ctx) -> Response {
         }
     }
 
-    // A command timeout or malformed acknowledgement can happen after the
-    // script has persisted its record. Return the ID only if status confirms it.
     if let Some(response) = confirmed_start_response(&id).await {
         return response;
     }

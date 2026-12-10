@@ -566,7 +566,9 @@
             index = position;
             var current = images[index];
             if (!initial) {
-                record.title_node.textContent = prefix + (current.name || HF.tr('Image'));
+                var image_title = current.name || HF.tr('Image');
+                record.title_node._fmBaseTitle = image_title;
+                record.title_node.textContent = prefix + image_title;
                 HF.window_manager.render_taskbar();
             }
             clearImage(); error.style.display = 'none';
@@ -1003,7 +1005,9 @@
             queue.index = index;
             var next = current_item();
             if (record.title_node) {
-                record.title_node.textContent = prefix + (next.name || HF.tr('PDF'));
+                var pdf_title = next.name || HF.tr('PDF');
+                record.title_node._fmBaseTitle = pdf_title;
+                record.title_node.textContent = prefix + pdf_title;
                 if (HF.window_manager.render_taskbar) HF.window_manager.render_taskbar();
             }
             path.textContent = next.path || '-';
@@ -1041,7 +1045,7 @@
         }
 
         var record = HF.window_manager.create({
-            title: prefix + (item.name || HF.tr('PDF')),
+            title: item.name || HF.tr('PDF'),
             icon: item.icon_name || 'pdf',
             className: 'fm-window-pdf',
             content: content,
@@ -1290,7 +1294,9 @@
             queue.index = index;
             var next = current_item();
             if (record.title_node) {
-                record.title_node.textContent = prefix + (next.name || HF.tr(is_audio ? 'Music' : 'Video'));
+                var media_title = next.name || HF.tr(is_audio ? 'Music' : 'Video');
+                record.title_node._fmBaseTitle = media_title;
+                record.title_node.textContent = prefix + media_title;
                 if (HF.window_manager.render_taskbar) HF.window_manager.render_taskbar();
             }
             path.textContent = next.path || '-';
@@ -1316,7 +1322,7 @@
         }
 
         var record = HF.window_manager.create({
-            title: prefix + (item.name || HF.tr(is_audio ? 'Music' : 'Video')),
+            title: item.name || HF.tr(is_audio ? 'Music' : 'Video'),
             icon: item.icon_name || (is_audio ? 'music' : 'video'),
             className: is_audio ? 'fm-window-audio' : 'fm-window-video',
             content: content,

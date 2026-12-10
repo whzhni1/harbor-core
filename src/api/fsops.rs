@@ -184,7 +184,7 @@ pub async fn api_navigation(ctx: &Ctx) -> Response {
                 meta::mkdir_p(&item.path);
             }
             if let Err(error) = config::write_quick_items(&ctx.st.settings.config_path, &items) {
-                eprintln!("Failed to seed quick access items: {error}");
+                crate::log_warn!("Failed to seed quick access items: {error}");
             }
             items
         }

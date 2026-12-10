@@ -53,6 +53,9 @@ pub struct Settings {
     pub upload_session_hours: u64,
     pub transfer_history: usize,
     pub dev_mode: bool,
+    pub log_level: String,
+    pub log_file: String,
+    pub log_max_kb: u64,
 }
 
 impl Default for Settings {
@@ -80,6 +83,9 @@ impl Default for Settings {
             upload_session_hours: 24,
             transfer_history: 64,
             dev_mode: false,
+            log_level: crate::logger::DEFAULT_LOG_LEVEL.to_string(),
+            log_file: crate::logger::DEFAULT_LOG_FILE.to_string(),
+            log_max_kb: crate::logger::DEFAULT_LOG_MAX_KB,
         }
     }
 }
@@ -151,9 +157,6 @@ impl SystemAccess {
         false
     }
 
-    /// Authorize both the user-visible name and the resolved target. A symlink
-    /// can cross two protected system roots, so checking only the first scope
-    /// would allow a grant for one root to access another.
     pub fn missing_path<'a>(
         &self,
         session_id: Option<&str>,
@@ -374,8 +377,6 @@ impl AppState {
     }
 
     pub fn system_access_allowed(&self, headers: &HeaderMap, device_id: &str, path: &str) -> bool {
-        // Only local paths are resolved on this host. Remote callers should
-        // resolve on the device and use SystemAccess::paths_allowed instead.
         let actual = if device_id.is_empty() {
             paths::canonical_for_policy(path).unwrap_or_else(|| path.to_string())
         } else {
@@ -516,19 +517,14 @@ impl Ctx {
         Ok(path)
     }
 
-    /// Resolve and authorize a path that will be read. The target may be
-    /// missing; its nearest existing ancestor is still policy-checked.
     pub fn read_path(&self, value: &str) -> ApiResult<String> {
         self.checked_path(value)
     }
 
-    /// Resolve and authorize an existing or replacement target for mutation.
     pub fn write_path(&self, value: &str) -> ApiResult<String> {
         self.checked_path(value)
     }
 
-    /// Resolve and authorize a path intended to be newly created. Unlike a
-    /// parent-only check, this checks the full prospective path against policy.
     pub fn create_path(&self, value: &str) -> ApiResult<String> {
         self.checked_path(value)
     }
@@ -545,8 +541,6 @@ impl Ctx {
         self.walk_checked(source, Some(destination), true)
     }
 
-    // Do not follow directory symlinks during traversal; checked_path still
-    // resolves each node for policy, including every prospective rename target.
     fn walk_checked(&self, root: &str, destination: Option<&str>, write: bool) -> ApiResult<()> {
         let source = if write {
             self.write_path(root)?
@@ -735,7 +729,6 @@ mod secret_tests {
         let state = root.join("state");
         let original_secret = fs::read(state.join("secret")).unwrap();
         let original_auth = fs::read(state.join("auth.key")).unwrap();
-        // Existing owner-owned, non-private legacy files are tightened, not rotated.
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
         fs::set_permissions(state.join("secret"), fs::Permissions::from_mode(0o644)).unwrap();

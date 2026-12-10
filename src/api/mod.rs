@@ -165,6 +165,10 @@ pub async fn dispatch(
 }
 
 async fn dispatch_request(st: Arc<AppState>, name: String, req: Request) -> Response {
+    let req_id = req
+        .extensions()
+        .get::<crate::logger::RequestId>()
+        .map(|r| r.0);
     let uri = req.uri().clone();
     let method = req.method().clone();
     let headers = req.headers().clone();
@@ -337,7 +341,30 @@ async fn dispatch_request(st: Arc<AppState>, name: String, req: Request) -> Resp
         if remote_params.get("remote_action").is_none() {
             remote_params.set("remote_action", "rpc");
         }
-        return crate::remote::dispatch(&st, &remote_params, ctx.is_post()).await;
+        let action = remote_params.get("remote_action").unwrap_or_default();
+        let rpc_action = remote_params.get("rpc_action");
+        let label = match rpc_action.as_deref() {
+            Some(rpc) if action == "rpc" => {
+                let tok = crate::logger::safe_token(rpc);
+                format!("{method} /api/v1/{name} remote=rpc:{tok}")
+            }
+            _ => {
+                let tok = crate::logger::safe_token(&action);
+                format!("{method} /api/v1/{name} remote={tok}")
+            }
+        };
+        if let Some(id) = req_id {
+            crate::logger::update_request(id, label.clone());
+        }
+        let quiet_info = crate::logger::is_quiet_remote(&action, rpc_action.as_deref());
+        let mut response = crate::remote::dispatch(&st, &remote_params, ctx.is_post()).await;
+        let meta = crate::logger::RequestMeta {
+            label,
+            quiet_info,
+            is_static: false,
+        };
+        response.extensions_mut().insert(meta);
+        return response;
     }
     if params.get("_hf_device").is_some() {
         return fail(
@@ -354,6 +381,46 @@ fn api_ssh_journal() -> Response {
     ok(serde_json::json!({
         "pool": crate::ssh::pool_snapshot(),
     }))
+}
+
+fn api_logs(ctx: &Ctx) -> Response {
+    let cursor = ctx.params.get("cursor").and_then(|v| v.parse().ok());
+    let ino = ctx.params.get("ino").and_then(|v| v.parse().ok());
+    let history = ctx.params.get("history").as_deref() == Some("1");
+    let limit = ctx
+        .params
+        .get("limit")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(crate::logger::DEFAULT_LOG_READ_BYTES);
+    match crate::logger::read_log_chunk(cursor, ino, limit, history) {
+        Ok(chunk) => ok(json!({
+            "available": chunk.available,
+            "path": chunk.path,
+            "level": chunk.level,
+            "lines": chunk.lines,
+            "offset": chunk.offset,
+            "ino": chunk.ino.to_string(),
+            "size": chunk.size,
+            "reset": chunk.reset,
+            "history_available": chunk.history_available,
+        })),
+        Err(message) => fail(1, &message, serde_json::Value::Null),
+    }
+}
+
+fn api_logs_clear(ctx: &Ctx) -> Response {
+    if !ctx.is_post() {
+        return fail_status(
+            StatusCode::METHOD_NOT_ALLOWED,
+            1,
+            "POST required",
+            serde_json::Value::Null,
+        );
+    }
+    match crate::logger::clear_log_file() {
+        Ok(()) => ok(json!({ "cleared": true })),
+        Err(message) => fail(1, &message, serde_json::Value::Null),
+    }
 }
 
 fn system_access_scope(ctx: &Ctx) -> Option<(String, String, String)> {
@@ -407,6 +474,7 @@ fn api_system_access_status(ctx: &Ctx) -> Response {
         .allowed(&session_id, &device_id, &scope);
     ok(json!({
         "allowed": all_allowed || scope_allowed,
+        "totp_enabled": crate::security::is_enabled(&ctx.st),
         "scope": if all_allowed { "*" } else { scope.as_str() },
         "timeout_enabled": prefs.system_access_timeout_enabled != 0,
         "timeout_minutes": prefs.system_access_timeout_minutes,
@@ -430,32 +498,10 @@ async fn api_system_access_unlock(ctx: &Ctx) -> Response {
         Some(id) => id,
         None => return unauthorized(&ctx.headers),
     };
-    let password = ctx.params.get("password").unwrap_or_default().to_string();
-    let verify_st = ctx.st.clone();
-    let password_ok =
-        tokio::task::spawn_blocking(move || crate::security::check_password(&verify_st, &password))
-            .await
-            .unwrap_or(false);
-    if !password_ok {
-        return fail_status(
-            StatusCode::UNAUTHORIZED,
-            1,
-            "Password verification failed",
-            serde_json::Value::Null,
-        );
-    }
-    if crate::security::is_enabled(&ctx.st)
-        && !crate::security::verify_active_code(
-            &ctx.st,
-            &ctx.params.get("totp_code").unwrap_or_default(),
-        )
-    {
-        return fail_status(
-            StatusCode::UNAUTHORIZED,
-            1,
-            "Two-factor verification failed",
-            serde_json::Value::Null,
-        );
+    let password = ctx.params.str_or("password", "");
+    let totp = ctx.params.str_or("totp_code", "");
+    if let Some(resp) = crate::security::verify_credentials(&ctx.st, &password, &totp).await {
+        return resp;
     }
     let timeout_enabled = ctx.params.get("timeout_enabled").as_deref() != Some("0");
     let current_prefs = ctx.prefs();
@@ -620,6 +666,8 @@ async fn dispatch_endpoint(name: &str, ctx: &Ctx) -> Response {
         "tasks" => transferops::api_tasks(ctx).await,
         "task_cancel" => transferops::api_task_cancel(ctx).await,
         "ssh_journal" => api_ssh_journal(),
+        "logs" => api_logs(ctx),
+        "logs_clear" => api_logs_clear(ctx),
         other => fail(
             404,
             &format!("Unknown endpoint: {other}"),

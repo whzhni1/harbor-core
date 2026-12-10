@@ -1,3 +1,4 @@
+/* Main styles for the Harbor File Pro file manager interface. */
 .file-manager{
     width: 100%;
     max-width: none;
@@ -47,7 +48,8 @@
     min-width: 0;
     height: 34px;
     margin-left: 4px;
-    padding: 0 4px 0 8px;
+    padding: 0 4px;
+    box-sizing: border-box;
     flex: 1;
     overflow: hidden;
     border: 1px solid var(--fm-border);
@@ -2005,7 +2007,7 @@
     padding: 12px 14px;
     border: 1px solid var(--fm-border);
     border-radius: 8px;
-    background: var(--fm-soft, #f5f7fa);
+    background: var(--fm-control, #f5f7fa);
     color: var(--fm-text);
     font-size: 12px;
     line-height: 1.55;
@@ -4047,27 +4049,6 @@ html[data-harbor-wallpaper]{
     display: none;
 }
 
-.fm-security-status.is-loading{
-    display: block;
-}
-
-.fm-security-status.is-loading::before{
-    content: "";
-    display: inline-block;
-    width: 12px;
-    height: 12px;
-    margin-right: 8px;
-    border: 2px solid currentColor;
-    border-right-color: transparent;
-    border-radius: 50%;
-    vertical-align: -2px;
-    animation: fm-verifying-spin .75s linear infinite;
-}
-
-@keyframes fm-verifying-spin{
-    to{transform:rotate(360deg)}
-}
-
 .fm-security-session{
     display: flex;
     align-items: center;
@@ -4101,27 +4082,6 @@ html[data-harbor-wallpaper]{
 .fm-security-inline .fm-settings-control{
     flex: 1 1 130px;
     min-width: 110px;
-}
-
-.fm-security-disable{
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    margin: .25rem 0 .75rem;
-}
-
-.fm-security-disable[hidden]{
-    display: none;
-}
-
-.fm-security-disable .fm-settings-label{
-    flex: 1 1 auto;
-    margin: 0;
-}
-
-.fm-security-disable .fm-settings-control{
-    width: 150px;
-    flex: 0 1 150px;
 }
 
 .fm-security-panel{
@@ -4188,3 +4148,208 @@ html[data-harbor-wallpaper]{
 .fm-memory-hex-table{width:100%;table-layout:auto;border-collapse:separate;border-spacing:0}
 .fm-memory-hex-table thead th{position:sticky;top:0;z-index:2;background:transparent}
 .fm-memory-hex-cell,.fm-memory-ascii-cell{box-sizing:border-box;width:1ch;height:1ch;min-width:1ch;min-height:1ch}
+
+.fm-logs-window .fm-window-body{
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    padding: 0;
+}
+
+.fm-logs-window .fm-window-control[data-window-action="logs-clear"] .fm-window-control-symbol{
+    width: 14px;
+    height: 14px;
+    flex: 0 0 14px;
+    transform: none;
+}
+
+.fm-logs-window .fm-window-control[data-window-action="logs-jump"] .fm-window-control-symbol{
+    font-size: 14px;
+    transform: none;
+}
+
+.fm-logs-window.fm-window-maximized:not(.is-chrome-hidden) .fm-logs-panel{
+    padding-top: 42px;
+}
+
+.fm-logs-window.fm-window-maximized:not(.is-chrome-hidden) .fm-logs-level-panel{
+    top: 42px;
+}
+
+.fm-logs-panel{
+    color: var(--fm-text);
+    transition: padding-top 0.2s ease;
+}
+
+.fm-logs-level-panel{
+    width: min(190px, 68%);
+}
+
+.fm-logs-list-options{
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.fm-logs-view{
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow: auto;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+    padding: 8px 12px;
+    background: var(--fm-control, #f5f7fa);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12px;
+    line-height: 1.55;
+    user-select: text;
+    -webkit-user-select: text;
+    -webkit-touch-callout: default;
+}
+
+.fm-logs-empty{
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--fm-muted);
+    font-size: 13px;
+    pointer-events: none;
+}
+
+.fm-logs-empty[hidden]{
+    display: none;
+}
+
+.fm-log-line{
+    display: block;
+    padding: 1px 4px;
+    border-radius: 3px;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
+.fm-log-line[hidden]{
+    display: none;
+}
+
+.fm-log-ts{
+    color: var(--fm-muted);
+    margin-right: 2px;
+}
+
+.fm-log-badge{
+    display: inline-block;
+    min-width: 40px;
+    margin-right: 2px;
+    padding: 0 5px;
+    border-radius: 3px;
+    font-size: 11px;
+    font-weight: 600;
+    text-align: center;
+}
+
+.fm-log-thread{
+    color: var(--fm-muted);
+    margin-right: 2px;
+}
+
+.fm-log-line.is-panic{
+    background: rgba(185, 28, 28, .12);
+}
+
+.fm-log-badge.is-panic{
+    background: #b91c1c;
+    color: #fff;
+}
+
+.fm-log-badge.is-error{
+    background: rgba(185, 28, 28, .15);
+    color: #b91c1c;
+}
+
+.fm-log-line.is-error .fm-log-msg{
+    color: #991b1b;
+}
+
+.fm-log-badge.is-warn{
+    background: rgba(180, 83, 9, .15);
+    color: #92400e;
+}
+
+.fm-log-line.is-warn .fm-log-msg{
+    color: #92400e;
+}
+
+.fm-log-badge.is-info{
+    background: rgba(23, 101, 184, .14);
+    color: #1765b8;
+}
+
+.fm-log-line.is-info .fm-log-msg{
+    color: #1765b8;
+}
+
+.fm-log-badge.is-debug{
+    background: rgba(100, 116, 139, .16);
+    color: #475569;
+}
+
+.fm-log-line.is-debug .fm-log-msg{
+    color: var(--fm-muted);
+}
+
+.fm-log-line.is-match{
+    background: rgba(245, 158, 11, .16);
+}
+
+.fm-log-line.is-match-current{
+    background: rgba(245, 158, 11, .32);
+    box-shadow: inset 2px 0 0 var(--fm-accent);
+}
+
+[data-harbor-theme="dark"] .fm-log-line.is-panic{
+    background: rgba(248, 113, 113, .18);
+}
+
+[data-harbor-theme="dark"] .fm-log-badge.is-error{
+    background: rgba(248, 113, 113, .22);
+    color: #fca5a5;
+}
+
+[data-harbor-theme="dark"] .fm-log-line.is-error .fm-log-msg{
+    color: #fecaca;
+}
+
+[data-harbor-theme="dark"] .fm-log-badge.is-warn{
+    background: rgba(251, 191, 36, .2);
+    color: #fcd34d;
+}
+
+[data-harbor-theme="dark"] .fm-log-line.is-warn .fm-log-msg{
+    color: #fde68a;
+}
+
+[data-harbor-theme="dark"] .fm-log-badge.is-info{
+    background: rgba(139, 198, 255, .18);
+    color: #8bc6ff;
+}
+
+[data-harbor-theme="dark"] .fm-log-line.is-info .fm-log-msg{
+    color: #bae0ff;
+}
+
+[data-harbor-theme="dark"] .fm-log-badge.is-debug{
+    background: rgba(148, 163, 184, .2);
+    color: #cbd5e1;
+}
+
+[data-harbor-theme="dark"] .fm-log-line.is-match{
+    background: rgba(251, 191, 36, .16);
+}
+
+[data-harbor-theme="dark"] .fm-log-line.is-match-current{
+    background: rgba(251, 191, 36, .32);
+    box-shadow: inset 2px 0 0 var(--fm-accent);
+}

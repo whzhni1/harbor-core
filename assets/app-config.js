@@ -27,6 +27,8 @@ window.HARBOR_CONFIG = {
     "delete_item": "/api/v1/delete",
     "detect_type": "/api/v1/detect_type",
     "list": "/api/v1/list",
+    "logs": "/api/v1/logs",
+    "logs_clear": "/api/v1/logs_clear",
     "move": "/api/v1/move",
     "navigation": "/api/v1/navigation",
     "package_install_start": "/api/v1/package_install_start",

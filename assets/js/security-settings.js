@@ -1,3 +1,4 @@
+/* Security settings panel: account credentials and two-factor authentication. */
 (function (HF) {
     'use strict';
 
@@ -13,15 +14,20 @@
             if (node) node.value = '';
         });
     }
-    function status(message, failed, loading) {
+    function status(message, failed) {
         var node = by_id('fm_security_status');
+        if (failed) {
+            if (node) {
+                node.textContent = '';
+                node.classList.remove('is-error');
+            }
+            if (HF.notify) HF.notify(message || tr('That did not work'), 'notice');
+            return;
+        }
         if (node) {
             node.textContent = message || '';
-            node.classList.toggle('is-error', !!failed);
-            node.classList.toggle('is-loading', !!loading);
-            node.setAttribute('aria-busy', loading ? 'true' : 'false');
+            node.classList.toggle('is-error', false);
         }
-        if (failed && HF.notify) HF.notify(message || tr('That did not work'), 'error');
     }
 
     function button_busy(id, active) {
@@ -56,7 +62,7 @@
         if (secret) secret.textContent = '';
         var uri = by_id('fm_security_totp_uri');
         if (uri) uri.textContent = '';
-        clear_inputs(['fm_security_totp_code', 'fm_security_totp_disable_code']);
+        clear_inputs(['fm_security_totp_code']);
         if (HF.security_totp_setup_inflight) {
             HF.security_totp_cancel_requested = true;
             render();
@@ -95,7 +101,6 @@
         if (HF.security_settings_reset_pending) {
             if (user) user.value = state.username || 'admin';
             clear_inputs([
-                'fm_security_current_password',
                 'fm_security_new_password',
                 'fm_security_confirm_password',
                 'fm_security_totp_code'
@@ -105,6 +110,7 @@
             user.value = state.username || 'admin';
         }
         var enabled = state.totp_enabled === true;
+        if (HF.state && HF.state.preferences) HF.state.preferences.totp_required = enabled;
         var pending = state.totp_pending === true;
         var setupActive = HF.security_totp_setup_active === true;
         var toggle = by_id('fm_security_totp_start');
@@ -124,8 +130,6 @@
         }
         var setup = by_id('fm_security_totp_setup');
         if (setup) setup.hidden = !(pending && setupActive && !enabled);
-        var disablePanel = by_id('fm_security_totp_disable');
-        if (disablePanel) disablePanel.hidden = true;
         var loggedIn = by_id('fm_security_logged_in');
         if (loggedIn) loggedIn.textContent = tr('Signed in as %s').replace('%s', state.username || 'admin');
         status(
@@ -159,25 +163,24 @@
             if (message && HF.set_status) HF.set_status(message, 'success');
             return true;
         }
-        status((res && res.message) || tr('That did not work'), true);
+        status(res && res.message, true);
         return false;
     }
 
     HF.security_save_account = function security_save_account() {
-        if (by_id('fm_settings_security_save') && by_id('fm_settings_security_save').disabled) return;
-        var current = value_of('fm_security_current_password');
+        var save = by_id('fm_settings_security_save');
+        if (save && save.disabled) return;
+        var state = HF.security_state || {};
         var username = value_of('fm_security_username').trim();
         var newPassword = value_of('fm_security_new_password');
         var confirmPassword = value_of('fm_security_confirm_password');
-        var oldUsername = (HF.security_state && HF.security_state.username) || 'admin';
+        var oldUsername = state.username || 'admin';
         var usernameChanged = username !== oldUsername;
         var passwordChanged = !!newPassword;
         if (!usernameChanged && !passwordChanged) {
+            if (confirmPassword) return status(tr('The two passwords do not match'), true);
             if (HF.set_status) HF.set_status(tr('No account changes to save'), 'notice');
             return;
-        }
-        if (!current && HF.security_state && HF.security_state.password_set !== false) {
-            return status(tr('Enter your current password'), true);
         }
         if (usernameChanged && !username) {
             return status(tr('Enter a username'), true);
@@ -185,34 +188,57 @@
         if (passwordChanged && newPassword !== confirmPassword) {
             return status(tr('The two passwords do not match'), true);
         }
-        status(tr('Verifying…'), false, true);
-        button_busy('fm_settings_security_save', true);
-        HF.Util.ajax({
-            url: HF.api.security_account,
-            type: 'POST',
-            data: {
-                current_password: current,
-                username: usernameChanged ? username : '',
-                new_password: newPassword,
-                confirm_password: confirmPassword
-            },
-            dataType: 'json',
-            success: function (res) {
-                button_busy('fm_settings_security_save', false);
-                if (applied(res, tr('Account settings saved.'))) {
-                    clear_inputs([
-                        'fm_security_current_password',
-                        'fm_security_new_password',
-                        'fm_security_confirm_password'
-                    ]);
+        var payload = {
+            username: usernameChanged ? username : '',
+            new_password: newPassword,
+            confirm_password: confirmPassword
+        };
+        function onSaved(data) {
+            HF.security_state = data || HF.security_state;
+            var user = by_id('fm_security_username');
+            if (user) user.value = (HF.security_state && HF.security_state.username) || 'admin';
+            clear_inputs([
+                'fm_security_new_password',
+                'fm_security_confirm_password'
+            ]);
+            render();
+        }
+        var savedLabel = (HF.labels && HF.labels.settings_saved) || 'Settings saved';
+        if (state.password_set === false || !HF.post_verified) {
+            button_busy('fm_settings_security_save', true);
+            HF.Util.ajax({
+                url: HF.api.security_account,
+                type: 'POST',
+                data: Object.assign({ current_password: '' }, payload),
+                dataType: 'json',
+                success: function (res) {
+                    button_busy('fm_settings_security_save', false);
+                    if (res && res.code === 0) {
+                        onSaved(res.data);
+                        if (HF.set_status) HF.set_status(tr(savedLabel), 'success');
+                    } else {
+                        status(res && res.message, true);
+                    }
+                },
+                error: function (xhr) {
+                    button_busy('fm_settings_security_save', false);
+                    var response = HF.response_json ? HF.response_json(xhr) : null;
+                    status(response && response.message, true);
                 }
-            },
-            error: function (xhr) {
-                button_busy('fm_settings_security_save', false);
-                var response = HF.response_json ? HF.response_json(xhr) : null;
-                status(response && response.message || tr('Cannot save account settings'), true);
-            }
-        });
+            });
+            return;
+        }
+        if (save) save.disabled = true;
+        function finish() {
+            if (save) save.disabled = false;
+        }
+        HF.post_verified({
+            url: HF.api.security_account,
+            data: payload,
+            totp: state.totp_enabled === true,
+            success_message: savedLabel,
+            on_success: onSaved
+        }).then(finish, finish);
     };
 
     HF.security_totp_setup = function security_totp_setup() {
@@ -221,90 +247,90 @@
             title: 'Security verification',
             message: tr('Enter your current password'),
             totp: false,
-            confirm: 'Verify'
+            verify: function (creds) {
+                return begin_totp_setup(creds.password);
+            }
         }).then(function (creds) {
             if (!creds) {
                 if (toggle) toggle.checked = false;
                 render();
-                return;
             }
-            begin_totp_setup(creds.password);
         });
     };
 
     function begin_totp_setup(password) {
-        HF.security_totp_setup_inflight = true;
-        status(tr('Verifying…'), false, true);
-        HF.security_totp_cancel_requested = false;
-        var setupRequest = (HF.security_totp_setup_request || 0) + 1;
-        HF.security_totp_setup_request = setupRequest;
-        var toggle = by_id('fm_security_totp_start');
-        if (toggle) toggle.disabled = true;
-        HF.Util.ajax({
-            url: HF.api.security_totp_setup,
-            type: 'POST',
-            data: { current_password: password },
-            dataType: 'json',
-            success: function (res) {
-                HF.security_totp_setup_inflight = false;
-                if (!res || res.code !== 0) {
+        return new Promise(function (ok, fail) {
+            HF.security_totp_setup_inflight = true;
+            HF.security_totp_cancel_requested = false;
+            var setupRequest = (HF.security_totp_setup_request || 0) + 1;
+            HF.security_totp_setup_request = setupRequest;
+            var toggle = by_id('fm_security_totp_start');
+            if (toggle) toggle.disabled = true;
+            HF.Util.ajax({
+                url: HF.api.security_totp_setup,
+                type: 'POST',
+                data: { current_password: password },
+                dataType: 'json',
+                success: function (res) {
+                    HF.security_totp_setup_inflight = false;
+                    if (!res || res.code !== 0) {
+                        HF.security_totp_cancel_requested = false;
+                        render();
+                        fail(new Error((res && res.message) || ''));
+                        return;
+                    }
+                    var data = res.data || {};
+                    HF.security_state = data.state || HF.security_state;
+                    if (HF.security_totp_cancel_requested || setupRequest !== HF.security_totp_setup_request) {
+                        HF.security_totp_cancel_requested = false;
+                        HF.security_totp_setup_active = true;
+                        HF.security_cancel_totp_setup();
+                        ok(res);
+                        return;
+                    }
+                    HF.security_totp_setup_active = true;
+                    var secret = by_id('fm_security_totp_secret');
+                    if (secret) secret.textContent = data.secret || '';
+                    var uri = by_id('fm_security_totp_uri');
+                    if (uri) uri.textContent = data.otpauth_url || '';
+                    var qr = by_id('fm_security_totp_qr');
+                    if (qr && data.otpauth_url && typeof window.qrcode === 'function') {
+                        try {
+                            var code = window.qrcode(0, 'M');
+                            code.addData(data.otpauth_url);
+                            code.make();
+                            qr.src = code.createDataURL(6, 4);
+                            qr.hidden = false;
+                        } catch (e) {
+                            qr.removeAttribute('src');
+                            qr.hidden = true;
+                        }
+                    }
+                    var panel = by_id('fm_security_totp_setup');
+                    if (panel) panel.hidden = false;
+                    render();
+                    ok(res);
+                },
+                error: function (xhr) {
+                    HF.security_totp_setup_inflight = false;
+                    var cancelled = HF.security_totp_cancel_requested;
                     HF.security_totp_cancel_requested = false;
                     render();
-                    status((res && res.message) || tr('Cannot start the two-factor setup'), true);
-                    return;
-                }
-                var data = res.data || {};
-                HF.security_state = data.state || HF.security_state;
-                if (HF.security_totp_cancel_requested || setupRequest !== HF.security_totp_setup_request) {
-                    HF.security_totp_cancel_requested = false;
-                    HF.security_totp_setup_active = true;
-                    HF.security_cancel_totp_setup();
-                    return;
-                }
-                HF.security_totp_setup_active = true;
-                var secret = by_id('fm_security_totp_secret');
-                if (secret) secret.textContent = data.secret || '';
-                var uri = by_id('fm_security_totp_uri');
-                if (uri) uri.textContent = data.otpauth_url || '';
-                var qr = by_id('fm_security_totp_qr');
-                if (qr && data.otpauth_url && typeof window.qrcode === 'function') {
-                    try {
-                        var code = window.qrcode(0, 'M');
-                        code.addData(data.otpauth_url);
-                        code.make();
-                        qr.src = code.createDataURL(6, 4);
-                        qr.hidden = false;
-                    } catch (e) {
-                        qr.removeAttribute('src');
-                        qr.hidden = true;
+                    if (!cancelled) {
+                        var response = HF.response_json ? HF.response_json(xhr) : null;
+                        fail(new Error((response && response.message) || ''));
+                    } else {
+                        ok(null);
                     }
                 }
-                var panel = by_id('fm_security_totp_setup');
-                if (panel) panel.hidden = false;
-                HF.security_state = data.state || HF.security_state;
-                clear_inputs(['fm_security_current_password']);
-                render();
-            },
-            error: function (xhr) {
-                HF.security_totp_setup_inflight = false;
-                var cancelled = HF.security_totp_cancel_requested;
-                HF.security_totp_cancel_requested = false;
-                if (!cancelled) {
-                    var response = HF.response_json ? HF.response_json(xhr) : null;
-                    render();
-                    status(response && response.message || tr('Cannot start the two-factor setup'), true);
-                } else {
-                    render();
-                }
-            }
+            });
         });
-    };
+    }
 
     HF.security_totp_confirm = function security_totp_confirm() {
         if (by_id('fm_security_totp_confirm') && by_id('fm_security_totp_confirm').disabled) return;
         var code = value_of('fm_security_totp_code');
         if (!code) return status(tr('Enter the six-digit code'), true);
-        status(tr('Verifying…'), false, true);
         button_busy('fm_security_totp_confirm', true);
         HF.Util.ajax({
             url: HF.api.security_totp_enable,
@@ -326,9 +352,10 @@
                     if (uri) uri.textContent = '';
                 }
             },
-            error: function () {
+            error: function (xhr) {
                 button_busy('fm_security_totp_confirm', false);
-                status(tr('Cannot enable the second factor'), true);
+                var response = HF.response_json ? HF.response_json(xhr) : null;
+                status(response && response.message, true);
             }
         });
     };
@@ -339,7 +366,6 @@
             title: 'Security verification',
             message: tr('Enter the six-digit code to turn off two-factor authentication.'),
             totp: true,
-            confirm: 'Verify',
             verify: function (creds) {
                 return new Promise(function (ok, fail) {
                     HF.security_totp_disable_inflight = true;
@@ -350,17 +376,21 @@
                         dataType: 'json',
                         success: function (res) {
                             HF.security_totp_disable_inflight = false;
-                            if (applied(res, tr('Two-factor authentication is off.'))) {
+                            if (res && res.code === 0) {
                                 HF.security_totp_setup_active = false;
-                                clear_inputs(['fm_security_current_password', 'fm_security_totp_code', 'fm_security_totp_disable_code']);
+                                HF.security_state = res.data || HF.security_state;
+                                clear_inputs(['fm_security_totp_code']);
+                                render();
+                                if (HF.set_status) HF.set_status(tr('Two-factor authentication is off.'), 'success');
                                 ok(res);
                             } else {
-                                fail(new Error((res && res.message) || tr('Cannot disable the second factor')));
+                                fail(new Error((res && res.message) || ''));
                             }
                         },
-                        error: function () {
+                        error: function (xhr) {
                             HF.security_totp_disable_inflight = false;
-                            fail(new Error(tr('Cannot disable the second factor')));
+                            var response = HF.response_json ? HF.response_json(xhr) : null;
+                            fail(new Error((response && response.message) || ''));
                         }
                     });
                 });
@@ -400,11 +430,9 @@
         if (username) username.value = (HF.security_state && HF.security_state.username) || 'admin';
         HF.security_settings_reset_pending = false;
         clear_inputs([
-            'fm_security_current_password',
             'fm_security_new_password',
             'fm_security_confirm_password',
-            'fm_security_totp_code',
-            'fm_security_totp_disable_code'
+            'fm_security_totp_code'
         ]);
         if (HF.security_totp_setup_inflight) {
             HF.security_totp_cancel_requested = true;

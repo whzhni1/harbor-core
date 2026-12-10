@@ -23,11 +23,20 @@ pub fn ok(data: Value) -> Response {
     )
 }
 
+fn attach_fail(mut response: Response, code: i64, message: &str) -> Response {
+    response.extensions_mut().insert(crate::logger::FailInfo {
+        code,
+        message: message.to_string(),
+    });
+    response
+}
+
 pub fn fail(code: i64, message: &str, data: Value) -> Response {
-    json_response(
+    let response = json_response(
         StatusCode::OK,
         json!({ "code": code, "message": i18n::translate(message), "data": data }),
-    )
+    );
+    attach_fail(response, code, message)
 }
 
 pub fn fail_status(status: StatusCode, code: i64, message: &str, data: Value) -> Response {
@@ -35,7 +44,7 @@ pub fn fail_status(status: StatusCode, code: i64, message: &str, data: Value) ->
     if !data.is_null() {
         body["data"] = data;
     }
-    json_response(status, body)
+    attach_fail(json_response(status, body), code, message)
 }
 
 pub fn fail_code(
@@ -55,7 +64,7 @@ pub fn fail_code(
         body["error"]["detail"] = data.clone();
         body["data"] = data;
     }
-    json_response(status, body)
+    attach_fail(json_response(status, body), code, message)
 }
 
 pub type ApiResult<T = Response> = Result<T, ApiError>;

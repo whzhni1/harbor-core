@@ -1269,6 +1269,13 @@ impl TaskRegistry {
                     if !error.data.is_null() {
                         state["failure_data"] = error.data;
                     }
+                    if matches!(terminal, Status::Failed | Status::Unknown) {
+                        let op = state["operation"].as_str().unwrap_or("job");
+                        let msg = crate::logger::sanitize_field(&error.message, 256);
+                        let id = &entry.id;
+                        let kind = terminal.as_str();
+                        crate::log_error!("task {id} ({op}) {kind}: {msg}");
+                    }
                     terminal
                 }
             };

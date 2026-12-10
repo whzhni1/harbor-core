@@ -10,6 +10,7 @@ mod i18n;
 mod icons;
 mod ioops;
 mod limits;
+mod logger;
 mod meta;
 mod params;
 mod paths;
@@ -69,6 +70,9 @@ OPTIONS:
         --session-ttl <s>     absolute session lifetime (default 43200)
         --session-idle <s>    log out after this idle time, 0 disables (default 7200)
         --no-session-sliding  keep the fixed expiry instead of renewing active sessions
+        --log-level <level>   off|error|warn|info|debug (default info)
+        --log-file <path>     log file, directory, or none (default /tmp/harbor_file_pro/harbor-core.log)
+        --log-max-kb <kb>     log file rotation size in KB (default 2048)
         --dev                 load web assets from ./assets on disk (developer mode)
     -v, --version              print version and binary architecture
     -h, --help
@@ -348,6 +352,39 @@ fn settings_from_args(args: &[String]) -> Settings {
                     i += 1;
                 }
             }
+            "--log-level" => {
+                let Some(v) = take(i + 1) else {
+                    eprintln!("harbor-core: --log-level requires off|error|warn|info|debug");
+                    std::process::exit(2);
+                };
+                let Some(level) = logger::Level::parse(&v) else {
+                    eprintln!("harbor-core: invalid --log-level '{v}'");
+                    std::process::exit(2);
+                };
+                settings.log_level = level.as_str().to_string();
+                i += 1;
+            }
+            "--log-file" => {
+                let Some(v) = take(i + 1) else {
+                    eprintln!("harbor-core: --log-file requires a path or 'none'");
+                    std::process::exit(2);
+                };
+                if let Err(error) = logger::resolve_log_path(&v) {
+                    eprintln!("harbor-core: {error}");
+                    std::process::exit(2);
+                }
+                settings.log_file = v.trim().to_string();
+                i += 1;
+            }
+            "--log-max-kb" => {
+                if let Some(v) = take(i + 1) {
+                    if let Ok(n) = v.trim().parse::<u64>() {
+                        let clamped = n.clamp(logger::MIN_LOG_MAX_KB, logger::MAX_LOG_MAX_KB);
+                        settings.log_max_kb = clamped;
+                    }
+                    i += 1;
+                }
+            }
             option if option.starts_with('-') => {
                 eprintln!("harbor-core: unsupported option: {option}");
                 std::process::exit(2);
@@ -483,20 +520,45 @@ fn apply_uci(settings: &mut Settings, skip_root_policy: bool) {
     {
         settings.transfer_history = value.clamp(8, 4096);
     }
+    if let Some(v) = sec.get("log_level") {
+        if let Some(level) = logger::Level::parse(v) {
+            settings.log_level = level.as_str().to_string();
+        } else {
+            eprintln!("harbor-core: ignoring invalid UCI log_level '{v}'");
+        }
+    }
+    if let Some(v) = sec.get("log_file") {
+        match logger::resolve_log_path(v) {
+            Ok(_) => settings.log_file = v.trim().to_string(),
+            Err(error) => eprintln!("harbor-core: ignoring invalid UCI log_file: {error}"),
+        }
+    }
+    if let Some(value) = sec
+        .get("log_max_kb")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+    {
+        settings.log_max_kb = value.clamp(logger::MIN_LOG_MAX_KB, logger::MAX_LOG_MAX_KB);
+    }
     if settings.chunk_limit < settings.chunk_size {
         settings.chunk_limit = settings.chunk_size;
     }
 }
 
+fn fatal_exit(message: &str) -> ! {
+    if logger::enabled(logger::Level::Error) {
+        log_error!("{message}");
+    } else {
+        eprintln!("harbor-core: {message}");
+    }
+    std::process::exit(1);
+}
+
 fn run_server(settings: Settings) {
-    // The runtime has global compatibility links and upload staging. Without
-    // an interprocess lease, another daemon could expire a live upload.
+    logger::init(&settings);
+    logger::install_panic_hook(settings.version.clone());
     let _runtime_lock = match crate::tasks::lock_runtime_instance() {
         Ok(lock) => lock,
-        Err(error) => {
-            eprintln!("harbor-core: cannot acquire runtime lock: {error}");
-            std::process::exit(1);
-        }
+        Err(error) => fatal_exit(&format!("cannot acquire runtime lock: {error}")),
     };
     let workers = if settings.workers > 0 {
         settings.workers
@@ -511,10 +573,7 @@ fn run_server(settings: Settings) {
         .build()
     {
         Ok(r) => r,
-        Err(e) => {
-            eprintln!("harbor-core: cannot start runtime: {e}");
-            std::process::exit(1);
-        }
+        Err(e) => fatal_exit(&format!("cannot start runtime: {e}")),
     };
     runtime.block_on(async move {
         let listen = settings.listen.clone();
@@ -523,25 +582,21 @@ fn run_server(settings: Settings) {
         crate::paths::init_tmp_journal(&state.settings.state_dir);
         crate::paths::cleanup_tmp_journal();
         if let Err(error) = state.rotate_auth_key() {
-            eprintln!("harbor-core: cannot rotate session signing key: {error}");
-            std::process::exit(1);
+            fatal_exit(&format!("cannot rotate session signing key: {error}"));
         }
         let app = build_router(state.clone());
         let listener = match tokio::net::TcpListener::bind(&listen).await {
             Ok(l) => l,
-            Err(e) => {
-                eprintln!("harbor-core: cannot listen on {listen}: {e}");
-                std::process::exit(1);
-            }
+            Err(e) => fatal_exit(&format!("cannot listen on {listen}: {e}")),
         };
-        eprintln!(
-            "harbor-core {} listening on http://{} (password authentication, assets: {})",
-            state.settings.version,
-            listen,
-            web::ASSET_COUNT
-        );
+        let policy = state.settings.root_policy.as_str();
+        let ver = &state.settings.version;
+        let lvl = &state.settings.log_level;
+        let assets = web::ASSET_COUNT;
+        let info = format!("workers={workers}, policy={policy}, log={lvl}, assets={assets}");
+        log_info!("harbor-core {ver} listening on http://{listen} ({info})");
         if state.password_hash().is_none() {
-            eprintln!("harbor-core: no password set; run harbor-core init-auth locally");
+            log_warn!("no password set; run harbor-core init-auth locally");
         }
         crate::api::transferops::start_upload_maintenance(&state);
         let shutdown = async {
@@ -557,7 +612,7 @@ fn run_server(settings: Settings) {
                 _ = term.recv() => {}
                 _ = tokio::signal::ctrl_c() => {}
             }
-            eprintln!("harbor-core: shutting down, upload sessions are kept for resume");
+            log_info!("shutting down, upload sessions are kept for resume");
         };
         if let Err(e) = axum::serve(
             listener,
@@ -566,7 +621,7 @@ fn run_server(settings: Settings) {
         .with_graceful_shutdown(shutdown)
         .await
         {
-            eprintln!("harbor-core: server error: {e}");
+            log_error!("server error: {e}");
         }
     });
 }
@@ -655,7 +710,7 @@ async fn login_submit(State(st): State<Arc<AppState>>, req: Request) -> Response
     let client_ip = parts
         .extensions
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        .map(|connect| connect.0.ip().to_string())
+        .map(|connect| limits::real_client_ip(connect.0, &parts.headers).to_string())
         .unwrap_or_else(|| "unknown".to_string());
     let now = meta::now_secs();
     if let Some(locked_until) = st.login_limiter.blocked_until(&client_ip, now) {
@@ -708,7 +763,7 @@ async fn login_submit(State(st): State<Arc<AppState>>, req: Request) -> Response
             .unwrap_or(false);
     if !username_matches || !password_matches {
         let result = st.login_limiter.record_failure(&client_ip, now);
-        eprintln!("harbor-core: failed login from {client_ip}");
+        log_warn!("failed login from {client_ip}");
         match result {
             Some(res) if res.is_permanent => {
                 return bad_login(
@@ -764,11 +819,12 @@ async fn login_submit(State(st): State<Arc<AppState>>, req: Request) -> Response
         }
         if !security::verify_active_code(&st, &totp_code) {
             let _ = st.login_limiter.record_failure(&client_ip, now);
+            log_warn!("failed 2FA login from {client_ip}");
             return bad_login(lang, "Invalid two-factor code", None);
         }
     }
     if auth::password_needs_rehash(&existing) && st.set_password(&password).is_err() {
-        eprintln!("harbor-core: could not upgrade password hash");
+        log_warn!("could not upgrade password hash");
     }
     st.login_limiter.record_success(&client_ip);
     let key = match st.auth_key() {
@@ -880,6 +936,7 @@ async fn favicon(headers: HeaderMap, method: Method) -> Response {
 
 async fn io_endpoint(State(st): State<Arc<AppState>>, req: Request) -> Response {
     let (parts, body) = req.into_parts();
+    let req_id = parts.extensions.get::<logger::RequestId>().map(|r| r.0);
     let headers = parts.headers.clone();
     let method = parts.method.clone();
     let mut params = params::Params::parse(parts.uri.query().unwrap_or(""));
@@ -942,8 +999,18 @@ async fn io_endpoint(State(st): State<Arc<AppState>>, req: Request) -> Response 
         (Request::from_parts(parts, body), params)
     };
 
+    let mode = params.get("mode").unwrap_or_default();
+    let label = if mode.is_empty() {
+        format!("{method} /io")
+    } else {
+        format!("{method} /io mode={}", logger::safe_token(&mode))
+    };
+    if let Some(id) = req_id {
+        logger::update_request(id, label.clone());
+    }
+    let quiet_info = logger::is_quiet_io_mode(&mode);
     let lang = i18n::lang_for(&headers, &params);
-    i18n::scope(lang, async move {
+    let mut response = i18n::scope(lang, async move {
         if !ioops::authorized(&st, &headers, &params) {
             return reply::fail_status(
                 StatusCode::UNAUTHORIZED,
@@ -954,19 +1021,34 @@ async fn io_endpoint(State(st): State<Arc<AppState>>, req: Request) -> Response 
         }
         ioops::handle(st, params, req).await
     })
-    .await
+    .await;
+    let meta = logger::RequestMeta {
+        label,
+        quiet_info,
+        is_static: false,
+    };
+    response.extensions_mut().insert(meta);
+    response
 }
 
 async fn fallback(State(st): State<Arc<AppState>>, req: Request) -> Response {
-    let path = req.uri().path().trim_start_matches('/').to_string();
+    let method = req.method().clone();
+    let raw_path = req.uri().path().to_string();
+    let path = raw_path.trim_start_matches('/').to_string();
     if path.is_empty() {
         return index(State(st), req.headers().clone()).await;
     }
     let headers = req.headers().clone();
-    let response = web::serve_asset(&headers, &Method::GET, &path).await;
+    let mut response = web::serve_asset(&headers, &Method::GET, &path).await;
     if response.status() == StatusCode::NOT_FOUND {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     }
+    let meta = logger::RequestMeta {
+        label: format!("{method} {}", logger::sanitize_field(&raw_path, 96)),
+        quiet_info: true,
+        is_static: true,
+    };
+    response.extensions_mut().insert(meta);
     response
 }
 
@@ -1038,5 +1120,17 @@ mod cli_help_tests {
             .find(|line| line.contains("--max-connections"))
             .unwrap();
         assert!(help.contains(&format!("default {}", Settings::default().max_connections)));
+    }
+
+    #[test]
+    fn documented_log_defaults_match_settings() {
+        let help_line = |flag: &str| USAGE.lines().find(|l| l.contains(flag)).unwrap();
+        let defaults = Settings::default();
+        let expected_level = format!("default {}", defaults.log_level);
+        let expected_file = format!("default {}", defaults.log_file);
+        let expected_max = format!("default {}", defaults.log_max_kb);
+        assert!(help_line("--log-level").contains(&expected_level));
+        assert!(help_line("--log-file").contains(&expected_file));
+        assert!(help_line("--log-max-kb").contains(&expected_max));
     }
 }

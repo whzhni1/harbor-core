@@ -52,6 +52,7 @@ pub struct Prefs {
     pub terminal_ring_kb: i64,
     pub terminal_replay: i64,
     pub terminal_open_cwd: i64,
+    pub terminal_no_login: i64,
 }
 
 impl Default for Prefs {
@@ -88,6 +89,7 @@ impl Default for Prefs {
             terminal_ring_kb: 256,
             terminal_replay: 1,
             terminal_open_cwd: 1,
+            terminal_no_login: 0,
             glass: GLASS_LIMITS
                 .iter()
                 .map(|(k, _)| {
@@ -226,6 +228,7 @@ impl Prefs {
             terminal_ring_kb: setting_int(g("terminal_ring_kb"), d.terminal_ring_kb, 16, 4096),
             terminal_replay: number_bool(g("terminal_replay"), d.terminal_replay),
             terminal_open_cwd: number_bool(g("terminal_open_cwd"), d.terminal_open_cwd),
+            terminal_no_login: number_bool(g("terminal_no_login"), d.terminal_no_login),
             last_directory: g("last_directory").unwrap_or("").to_string(),
             update_mirror: mirror,
             open_type_map: g("open_type_map").unwrap_or("").to_string(),
@@ -293,6 +296,7 @@ impl Prefs {
         m.insert("terminal_ring_kb".into(), json!(self.terminal_ring_kb));
         m.insert("terminal_replay".into(), json!(self.terminal_replay));
         m.insert("terminal_open_cwd".into(), json!(self.terminal_open_cwd));
+        m.insert("terminal_no_login".into(), json!(self.terminal_no_login));
         m.insert("last_directory".into(), json!(self.last_directory));
         m.insert("update_mirror".into(), json!(self.update_mirror));
         m.insert("open_type_map".into(), json!(self.open_type_map));

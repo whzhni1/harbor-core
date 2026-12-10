@@ -12,8 +12,8 @@ pub use exec::{
     capture_bounded, run_args, run_args_cancelled, run_args_once, spawn_download, spawn_upload,
     ByteStream,
 };
-pub use pool::pool_snapshot;
-pub use terminal::{open_pty_login, PtySession};
+pub use pool::{has_terminal_slot, pool_snapshot};
+pub use terminal::{open_pty_async, PtySession};
 
 use std::path::{Path, PathBuf};
 #[cfg(test)]

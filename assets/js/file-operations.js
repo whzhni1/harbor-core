@@ -1,4 +1,4 @@
-
+/* File operations, context actions, archive jobs and tool installation helpers. */
 (function (HF) {
     HF.thumbnails_enabled_for_view = function thumbnails_enabled_for_view() {
         return ['large', 'medium', 'small', 'tile'].indexOf(HF.state.view_mode) >= 0;
@@ -287,9 +287,6 @@
         return !!(task && task.done && task.state === 'unknown');
     }
 
-    // One retry/cancellation policy for archive, install and thumbnail jobs.
-    // Callers own rendering and completion side effects; a closed/replaced job
-    // cannot be revived by a late HTTP response.
     HF.poll_job = function poll_job(options) {
         var controller = { cancelled: false, timer: null, failures: 0 };
         controller.cancel = function() {
@@ -834,9 +831,8 @@
                 HF.prompt_credentials({
                     title: 'Security verification',
                     message: path + (deviceId ? ' · ' + deviceId : ''),
-                    totp: 'optional',
+                    totp: data.totp_enabled === true,
                     extra: 'timeout',
-                    confirm: 'Verify and open',
                     timeoutDefaults: data,
                     verify: function(creds) {
                         return new Promise(function(ok, fail) {
@@ -1085,6 +1081,13 @@
         }
         if (data && data.terminal_replay != null) HF.state.preferences.terminal_replay = Number(data.terminal_replay) === 0 ? 0 : 1;
         if (data && data.terminal_open_cwd != null) HF.state.preferences.terminal_open_cwd = Number(data.terminal_open_cwd) === 0 ? 0 : 1;
+        if (data && data.terminal_no_login != null) HF.state.preferences.terminal_no_login = Number(data.terminal_no_login) === 1 ? 1 : 0;
+        if (data && ['off', 'error', 'warn', 'info', 'debug'].indexOf(data.log_level) >= 0) HF.state.preferences.log_level = data.log_level;
+        if (data && typeof data.log_file === 'string') HF.state.preferences.log_file = data.log_file;
+        if (data && data.log_max_kb != null) {
+            HF.state.preferences.log_max_kb = Math.min(65536, Math.max(64, Math.round(Number(data.log_max_kb)) || 2048));
+        }
+        if (data && data.totp_required != null) HF.state.preferences.totp_required = data.totp_required === true;
         HF.state.view_mode = HF.value_to_view_mode(HF.state.preferences.view_mode);
         HF.apply_editor_wrap_to_windows();
         HF.apply_line_numbers_to_windows();
@@ -1105,7 +1108,7 @@
     }
 
     HF.save_preferences = function save_preferences(options, success_message, on_ok, on_error, request_options) {
-        var section = options && ['editor', 'appearance', 'wallpaper', 'window', 'terminal'].indexOf(options.section) >= 0 ? options.section : 'basic';
+        var section = options && ['editor', 'appearance', 'wallpaper', 'window', 'terminal', 'log'].indexOf(options.section) >= 0 ? options.section : 'basic';
         var payload = { section: section };
         if (section === 'editor') {
             ['editor_auto_indent', 'editor_auto_wrap', 'editor_prism', 'show_line_numbers'].forEach(function(key) {
@@ -1126,7 +1129,11 @@
                 options.window_height : HF.state.preferences.window_height;
             payload.window_target = options && options.window_target === 'mobile' ? 'mobile' : 'desktop';
         } else if (section === 'terminal') {
-            ['terminal_ping', 'terminal_idle', 'terminal_ring_kb', 'terminal_replay', 'terminal_open_cwd'].forEach(function(key) {
+            ['terminal_ping', 'terminal_idle', 'terminal_ring_kb', 'terminal_replay', 'terminal_open_cwd', 'terminal_no_login', 'current_password', 'totp_code'].forEach(function(key) {
+                if (options[key] !== undefined) payload[key] = options[key];
+            });
+        } else if (section === 'log') {
+            ['log_level', 'log_file', 'log_max_kb'].forEach(function(key) {
                 if (options[key] !== undefined) payload[key] = options[key];
             });
         } else {
@@ -3209,8 +3216,6 @@
         down.disabled = index < 0 || index >= count - 1;
     }
 
-    // Shared touch lifecycle; callers retain their original gesture geometry
-    // and click-suppression behavior.
     function bind_long_press(node, outside, trigger) {
         var timer = null, sx = 0, sy = 0;
         function cancel() {
@@ -6273,7 +6278,9 @@
                 var prepared = owner.device_id && info.tool !== 'stat' ? HF.ensure_remote_files(owner) : Promise.resolve();
                 return prepared.then(function() {
                     var settings = Object.assign({ offer: true }, options, {
-                        owner: owner, name: info.package_name, tool: info.tool, on_success: null, on_error: null,
+                        owner: owner, name: info.package_name, tool: info.tool,
+                        installer: info.installer && info.installer !== 'none' ? info.installer : '',
+                        on_success: null, on_error: null,
                         verify: function() { return HF.check_dependency(info.tool, owner); }
                     }, HF.dependency_install_options(info, owner));
                     var job = HF.install_plugin(settings);
@@ -6297,6 +6304,7 @@
         var name = options.name || options.tool || options.item && options.item.name;
         var job = { owner: owner, options: options, item: options.item || { name: name, path: name, ext: 'repository' }, data: {
             done: true, success: false, state: 'missing', package_name: name, package_type: options.item ? options.item.ext : 'repository',
+            installer: options.installer || '',
             path: options.item ? options.item.path : name, message: options.message || HF.format_label(HF.tr('%s is not installed'), name)
         } };
         job.completion = new Promise(function(resolve) { job.resolve = resolve; });
@@ -6377,7 +6385,10 @@
 
     HF.start_package_install = function start_package_install(item) {
         HF.close_file_dialog('fm_package_confirm_dialog');
-        return HF.install_plugin({ owner: item, item: item, action: 'package_install_start', params: { path: item.path } });
+        return HF.install_plugin({
+            owner: item, item: item, action: 'package_install_start', params: { path: item.path },
+            installer: HF.package_installer_name(item.ext, item.path)
+        });
     };
 
     HF.open_package_confirm = function open_package_confirm(item) {

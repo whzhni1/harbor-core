@@ -144,7 +144,7 @@ impl SecretStore {
             Ok(text) => match decrypt(&key, &text) {
                 Ok(bytes) => (parse_entries(&bytes), true),
                 Err(error) => {
-                    eprintln!("harbor-core: {error}");
+                    crate::log_warn!("secret store error: {error}");
                     (BTreeMap::new(), false)
                 }
             },
